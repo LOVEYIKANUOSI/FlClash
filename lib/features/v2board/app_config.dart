@@ -7,8 +7,7 @@ class AppConfig {
   /// 默认面板地址：**源码里不写真实生产入口**（S-34）。
   ///
   /// 发行构建用 `--dart-define=PANEL_DEFAULT_URL=https://你的面板域名` 注入；
-  /// 未注入时为空字符串，登录页让用户自己填面板地址。
-  /// 这样克隆仓库或对构建产物做字符串提取都拿不到生产入口。
+  /// 登录页不提供地址输入框，发行版全部使用软件内置地址。
   static const defaultPanelUrl = String.fromEnvironment('PANEL_DEFAULT_URL');
 
   /// 订阅 token 的请求头名（面板 `Client` 中间件优先读它，兼容 `?token=`）。

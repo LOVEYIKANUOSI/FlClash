@@ -184,7 +184,7 @@ class V2BoardState extends ChangeNotifier {
       await _store.init();
       final normalizedPanelUrl = AppConfig.normalizeUrl(panelUrl);
       if (normalizedPanelUrl.isEmpty) {
-        throw const V2BoardException('请输入面板地址');
+        throw const V2BoardException('软件内置面板地址缺失，请更新客户端');
       }
 
       final result = await v2BoardClient.login(

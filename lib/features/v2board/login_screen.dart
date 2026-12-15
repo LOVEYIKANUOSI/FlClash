@@ -12,7 +12,6 @@ class V2BoardLoginScreen extends StatefulWidget {
 }
 
 class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
-  late final TextEditingController _panelController;
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
 
@@ -25,9 +24,6 @@ class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
   @override
   void initState() {
     super.initState();
-    _panelController = TextEditingController(
-      text: v2BoardState.panelUrl,
-    );
     _emailController.text = v2BoardState.email;
     _autoLogin = true;
     v2BoardState.addListener(_handleStateChanged);
@@ -36,7 +32,6 @@ class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
   @override
   void dispose() {
     v2BoardState.removeListener(_handleStateChanged);
-    _panelController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
@@ -51,7 +46,7 @@ class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
   Future<void> _submit() async {
     final email = _emailController.text.trim();
     final password = _passwordController.text;
-    final panel = _panelController.text.trim();
+    final panel = v2BoardState.panelUrl;
     if (email.isEmpty || !email.contains('@')) {
       setState(() => _localError = '请输入正确的邮箱');
       return;
@@ -61,7 +56,7 @@ class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
       return;
     }
     if (panel.isEmpty) {
-      setState(() => _localError = '请输入面板地址');
+      setState(() => _localError = '软件内置面板地址缺失，请更新客户端');
       return;
     }
     setState(() => _localError = null);
@@ -105,16 +100,6 @@ class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
                     ),
                   ),
                   const SizedBox(height: 32),
-                  TextField(
-                    controller: _panelController,
-                    keyboardType: TextInputType.url,
-                    textInputAction: TextInputAction.next,
-                    decoration: const InputDecoration(
-                      // 源码不写真实生产入口（S-34）：只给一个明显是示例的占位符。
-                      hintText: '面板地址（例如 https://panel.example.com）',
-                    ),
-                  ),
-                  const SizedBox(height: 16),
                   TextField(
                     controller: _emailController,
                     keyboardType: TextInputType.emailAddress,

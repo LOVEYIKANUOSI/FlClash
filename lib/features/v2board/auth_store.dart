@@ -96,8 +96,15 @@ class AuthStore {
     ]);
   }
 
-  /// 用户填写的面板地址；没填过就用默认生产入口。
-  String get panelUrl => _prefs?.getString(_panelUrlKey) ?? AppConfig.defaultPanelUrl;
+  /// 面板地址：发行版使用软件内置地址（构建时注入），不读取用户可编辑的
+  /// 旧配置；只有未注入内置地址的开发构建才兼容读取旧配置。
+  String get panelUrl {
+    final builtIn = AppConfig.normalizeUrl(AppConfig.defaultPanelUrl);
+    if (builtIn.isNotEmpty) {
+      return builtIn;
+    }
+    return _prefs?.getString(_panelUrlKey) ?? AppConfig.defaultPanelUrl;
+  }
 
   String? get email => _prefs?.getString(_emailKey);
 
