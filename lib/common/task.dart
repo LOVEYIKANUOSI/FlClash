@@ -1,11 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:archive/archive_io.dart';
-import 'package:drift/drift.dart';
-import 'package:drift_flutter/drift_flutter.dart';
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/database/database.dart';
+import 'package:fl_clash/common/dns_protection.dart';
+import 'package:fl_clash/common/mitm_module.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:flutter/foundation.dart';
@@ -13,34 +12,40 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart';
 
 Future<T> decodeJSONTask<T>(String data) async {
-  return await compute<String, T>(_decodeJSON, data);
+  return compute<String, T>(_decodeJSON, data);
 }
 
 Future<T> _decodeJSON<T>(String content) async {
   return json.decode(content);
 }
 
-Future<String> encodeJSONTask<T>(T data) async {
-  return await compute<T, String>(_encodeJSON, data);
-}
-
-Future<String> _encodeJSON<T>(T content) async {
-  return json.encode(content);
-}
-
 Future<String> encodeYamlTask<T>(T data) async {
-  return await compute<T, String>(_encodeYaml, data);
+  return compute<T, String>(_encodeYaml, data);
 }
 
 Future<String> _encodeYaml<T>(T content) async {
   return yaml.encode(content);
 }
 
-Future<List<Group>> toGroupsTask(ComputeGroupsState data) async {
-  return await compute<ComputeGroupsState, List<Group>>(_toGroupsTask, data);
+/// Throws [FormatException] when the file is not UTF-8.
+Future<String?> readTextFileTask(String path) {
+  return compute(_readTextFile, path);
 }
 
-Future<List<Group>> _toGroupsTask(ComputeGroupsState state) async {
+String? _readTextFile(String path) {
+  final file = File(path);
+  if (!file.existsSync()) {
+    return null;
+  }
+  return utf8.decode(file.readAsBytesSync());
+}
+
+Future<List<Group>> toGroupsTask(ComputeGroupsState data) async {
+  return compute<ComputeGroupsState, List<Group>>(buildGroups, data);
+}
+
+@visibleForTesting
+Future<List<Group>> buildGroups(ComputeGroupsState state) async {
   final proxiesData = state.proxiesData;
   final all = proxiesData.all;
   final sortType = state.sortType;
@@ -49,21 +54,18 @@ Future<List<Group>> _toGroupsTask(ComputeGroupsState state) async {
   final defaultTestUrl = state.defaultTestUrl;
   final proxies = proxiesData.proxies;
   if (proxies.isEmpty) return [];
-  final groupsRaw = all
-      .where((name) {
-        final proxy = proxies[name] ?? {};
-        return GroupTypeExtension.valueList.contains(proxy['type']);
-      })
-      .map((groupName) {
-        final group = proxies[groupName];
-        group['all'] = ((group['all'] ?? []) as List)
-            .map((name) => proxies[name])
-            .where((proxy) => proxy != null)
-            .toList();
-        return group;
-      })
-      .toList();
-  final groups = groupsRaw.map((e) => Group.fromJson(e)).toList();
+  final groups = <Group>[];
+  for (final groupName in all) {
+    final raw = proxies[groupName];
+    if (raw is! Map) continue;
+    if (!GroupTypeExtension.valueList.contains(raw['type'])) continue;
+    final memberNames = raw['all'];
+    final group = Map<String, dynamic>.from(raw);
+    group['all'] = memberNames is List
+        ? memberNames.map((name) => proxies[name]).nonNulls.toList()
+        : const [];
+    groups.add(Group.fromJson(group));
+  }
   return computeSort(
     groups: groups,
     sortType: sortType,
@@ -73,65 +75,214 @@ Future<List<Group>> _toGroupsTask(ComputeGroupsState state) async {
   );
 }
 
-Future<Map<String, dynamic>> makeRealProfileTask(
-  MakeRealProfileState data,
-) async {
-  return await compute<MakeRealProfileState, Map<String, dynamic>>(
-    _makeRealProfileTask,
-    data,
+Future<ClashConfig> clashConfigTask(Map<String, dynamic> data) async {
+  return compute<Map<String, dynamic>, ClashConfig>(_buildClashConfig, data);
+}
+
+ClashConfig _buildClashConfig(Map<String, dynamic> configMap) {
+  return ClashConfig.fromJson(configMap);
+}
+
+typedef ConfigCounts = ({int groups, int proxies, int rules});
+
+typedef RealProfile = ({String yaml, String md5, ConfigCounts counts});
+
+/// Counts what the Core was handed, not what the profile file declares.
+ConfigCounts configCountsOf(Map<Object?, Object?> config) {
+  int lengthOf(Object? value) => value is List ? value.length : 0;
+  return (
+    groups: lengthOf(config['proxy-groups']),
+    proxies: lengthOf(config['proxies']),
+    rules: lengthOf(config['rules']),
   );
 }
 
-Future<Map<String, dynamic>> _makeRealProfileTask(
-  MakeRealProfileState data,
-) async {
+String? lastMatchTarget(List<String> rules) {
+  for (int i = rules.length - 1; i >= 0; i--) {
+    final parsed = Rule.parse(rules[i]);
+    if (parsed.ruleAction == RuleAction.MATCH) {
+      final target = parsed.ruleTarget;
+      if (target != null && target.isNotEmpty) {
+        return target;
+      }
+    }
+  }
+  return null;
+}
+
+/// DNS 出口绑定的代理组/节点名（V2rayN `detour: proxy` 的等价物）。
+///
+/// 优先 MATCH 兜底规则的目标 —— 那就是流量默认交给的组，DNS 从同一个组
+/// 出去，解析器地理位置与出口一致；自定义 profile 再退而扫描策略组。
+/// 都没有时返回 null，由防泄露逻辑退回 `respect-rules`。
+String? resolveDnsDetour({
+  String? matchTarget,
+  List<String> rules = const [],
+  Object? proxyGroups,
+}) {
+  final fromMatch = sanitizeDnsDetour(matchTarget);
+  if (fromMatch != null) {
+    return fromMatch;
+  }
+  final fromRules = sanitizeDnsDetour(lastMatchTarget(rules));
+  if (fromRules != null) {
+    return fromRules;
+  }
+  if (proxyGroups is List) {
+    const groupTypes = {
+      'select',
+      'url-test',
+      'fallback',
+      'load-balance',
+      'relay',
+    };
+    for (final group in proxyGroups) {
+      if (group is! Map) continue;
+      final type = group['type'];
+      if (type is! String || !groupTypes.contains(type.toLowerCase())) {
+        continue;
+      }
+      final name = sanitizeDnsDetour(group['name'] as String?);
+      if (name != null) {
+        return name;
+      }
+    }
+  }
+  return null;
+}
+
+Future<RealProfile> makeRealProfileTask(MakeRealProfileState data) async {
+  return compute<MakeRealProfileState, RealProfile>(_makeRealProfileTask, data);
+}
+
+Future<RealProfile> _makeRealProfileTask(MakeRealProfileState data) async {
   final rawConfig = Map.from(data.rawConfig);
   final realPatchConfig = data.realPatchConfig;
   final profilesPath = data.profilesPath;
   final profileId = data.profileId;
-  final overrideDns = data.overrideDns;
+  final overrides = data.overrides;
   final addedRules = data.addedRules;
   final appendSystemDns = data.appendSystemDns;
   final defaultUA = data.defaultUA;
-  String getProvidersFilePathInner(String type, String url) {
+  String getProvidersFilePathInner(String type, String key) {
     return join(
       profilesPath,
-      'providers',
+      providersDirectoryName,
       profileId.toString(),
       type,
-      url.toMd5(),
+      key.toMd5(),
     );
   }
 
-  rawConfig['external-controller'] = realPatchConfig.externalController.value;
+  void confineProviders(String section, String type) {
+    final providers = rawConfig[section];
+    if (providers is! Map) {
+      return;
+    }
+    for (final name in providers.keys) {
+      final provider = providers[name];
+      if (provider is! Map || provider['type'] == 'inline') {
+        continue;
+      }
+      // Two providers may share a URL and differ only by header.
+      final url = provider['url'];
+      final hasUrl = url is String && url.isNotEmpty;
+      final path = getProvidersFilePathInner(
+        type,
+        hasUrl ? '$name@$url' : '$section/$name',
+      );
+      if (hasUrl) {
+        _migrateLegacyProviderFile(
+          legacyPath: getProvidersFilePathInner(type, url),
+          newPath: path,
+        );
+      }
+      provider['path'] = path;
+    }
+  }
+
+  rawConfig['external-controller'] =
+      data.safeMode || realPatchConfig.secret.isEmpty
+      ? ''
+      : realPatchConfig.externalController.value;
+  rawConfig['secret'] = realPatchConfig.secret;
+  // mihomo serves the unix and pipe controllers without a secret, and the unix
+  // one unlinks whatever sits at its path before opening it to everyone.
+  rawConfig['external-controller-tls'] = '';
+  rawConfig['external-controller-unix'] = '';
+  rawConfig['external-controller-pipe'] = '';
+  final iptables = rawConfig['iptables'];
+  if (iptables is Map) {
+    final inboundInterface = iptables['inbound-interface'];
+    if (inboundInterface is String && inboundInterface.contains(' ')) {
+      rawConfig['iptables'] = {'enable': false};
+    }
+  }
   rawConfig['external-ui'] = '';
-  rawConfig['interface-name'] = '';
+  switch (realPatchConfig.interfaceNameMode) {
+    case InterfaceNameMode.clear:
+      rawConfig['interface-name'] = '';
+    case InterfaceNameMode.follow:
+      break;
+    case InterfaceNameMode.custom:
+      rawConfig['interface-name'] = realPatchConfig.interfaceName;
+  }
   rawConfig['external-ui-url'] = '';
-  rawConfig['tcp-concurrent'] = realPatchConfig.tcpConcurrent;
-  rawConfig['unified-delay'] = realPatchConfig.unifiedDelay;
-  rawConfig['ipv6'] = realPatchConfig.ipv6;
+  rawConfig.addAll(realPatchConfig.generalOverrideJson);
   rawConfig['log-level'] = realPatchConfig.logLevel.name;
   rawConfig['port'] = 0;
   rawConfig['socks-port'] = 0;
   rawConfig['keep-alive-interval'] = realPatchConfig.keepAliveInterval;
+  rawConfig['keep-alive-idle'] = realPatchConfig.keepAliveIdle;
+  rawConfig['disable-keep-alive'] = realPatchConfig.disableKeepAlive;
+  rawConfig['routing-mark'] = realPatchConfig.routingMark;
   rawConfig['mixed-port'] = realPatchConfig.mixedPort;
   rawConfig['port'] = realPatchConfig.port;
   rawConfig['socks-port'] = realPatchConfig.socksPort;
   rawConfig['redir-port'] = realPatchConfig.redirPort;
   rawConfig['tproxy-port'] = realPatchConfig.tproxyPort;
-  rawConfig['find-process-mode'] = realPatchConfig.findProcessMode.name;
+  // 流量检查需要按进程归属内核连接以区分走代理/直连；Windows 上强制开启进程识别。
+  rawConfig['find-process-mode'] = system.isWindows
+      ? FindProcessMode.always.name
+      : realPatchConfig.findProcessMode.name;
   rawConfig['allow-lan'] = realPatchConfig.allowLan;
+  // The app owns local inbound authentication; a profile-provided
+  // skip-auth-prefixes could silently exempt loopback and defeat it.
+  rawConfig['authentication'] = data.authentication;
+  rawConfig['skip-auth-prefixes'] = [];
   rawConfig['mode'] = realPatchConfig.mode.name;
-  if (rawConfig['tun'] == null) {
-    rawConfig['tun'] = {};
+  // auto-route is always on, so without auto-detect-interface the core sends
+  // its own outbound back into the TUN unless interface-name binds it, and
+  // interface-name wins over the detected interface anyway. A profile's own
+  // dns-hijack may leave queries to other resolvers unhijacked, so only a
+  // picked key replaces any:53.
+  final tun = {
+    if (rawConfig['tun'] is Map) ...rawConfig['tun'] as Map,
+    'dns-hijack': defaultDnsHijack,
+    ...overrides.tun.overrideJson(overrides.tunOverrideKeys),
+    ...realPatchConfig.tun.coreJson,
+    'auto-detect-interface': true,
+  };
+  if (data.bypassPrivateRoute) {
+    tun['route-exclude-address'] = [
+      if (tun['route-exclude-address'] case final List routes) ...routes,
+      ...privateRouteAddress,
+    ];
   }
-  rawConfig['tun']['enable'] = realPatchConfig.tun.enable;
-  rawConfig['tun']['device'] = realPatchConfig.tun.device;
-  rawConfig['tun']['dns-hijack'] = realPatchConfig.tun.dnsHijack;
-  rawConfig['tun']['stack'] = realPatchConfig.tun.stack.name;
-  rawConfig['tun']['route-address'] = realPatchConfig.tun.routeAddress;
-  rawConfig['tun']['auto-route'] = realPatchConfig.tun.autoRoute;
-  rawConfig['geodata-loader'] = realPatchConfig.geodataLoader.name;
+  rawConfig['tun'] = tun;
+  rawConfig['geo-auto-update'] = realPatchConfig.geoAutoUpdate;
+  rawConfig['geo-update-interval'] = realPatchConfig.geoUpdateInterval;
+  final snifferOverride = overrides.sniffer.overrideJson(
+    overrides.snifferOverrideKeys,
+  );
+  if (snifferOverride.isNotEmpty) {
+    rawConfig['sniffer'] = mergeSnifferOverride(
+      rawConfig['sniffer'] is Map
+          ? Map<String, dynamic>.from(rawConfig['sniffer'] as Map)
+          : <String, dynamic>{},
+      snifferOverride,
+    );
+  }
   if (rawConfig['sniffer']?['sniff'] != null) {
     for (final value in (rawConfig['sniffer']?['sniff'] as Map).values) {
       if (value['ports'] != null && value['ports'] is List) {
@@ -140,41 +291,38 @@ Future<Map<String, dynamic>> _makeRealProfileTask(
       }
     }
   }
+  final mitm = mergeMitmModules(realPatchConfig.mitm.hostname, [
+    for (final module in data.mitmModules)
+      parseMitmModule(
+        module.content,
+        values: module.arguments,
+        resources: module.resources,
+      ),
+  ]);
+  rawConfig['mitm'] = realPatchConfig.mitm.coreJson(mitm.mitm);
   if (rawConfig['profile'] == null) {
     rawConfig['profile'] = {};
   }
-  if (rawConfig['proxy-providers'] != null) {
-    final proxyProviders = rawConfig['proxy-providers'] as Map;
-    for (final key in proxyProviders.keys) {
-      final proxyProvider = proxyProviders[key];
-      if (proxyProvider['type'] != 'http') {
-        continue;
-      }
-      if (proxyProvider['url'] != null) {
-        proxyProvider['path'] = getProvidersFilePathInner(
-          'proxies',
-          proxyProvider['url'],
-        );
-      }
+  void injectUnconfinedProviders(
+    String section,
+    Map<String, dynamic> injected,
+  ) {
+    if (injected.isEmpty) {
+      return;
     }
+    final providers = rawConfig[section];
+    rawConfig[section] = {
+      ...injected,
+      if (providers is Map) ...providers.cast<String, dynamic>(),
+    };
   }
-  if (rawConfig['rule-providers'] != null) {
-    final ruleProviders = rawConfig['rule-providers'] as Map;
-    for (final key in ruleProviders.keys) {
-      final ruleProvider = ruleProviders[key];
-      if (ruleProvider['type'] != 'http') {
-        continue;
-      }
-      if (ruleProvider['url'] != null) {
-        ruleProvider['path'] = getProvidersFilePathInner(
-          'rules',
-          ruleProvider['url'],
-        );
-      }
-    }
-  }
+
+  confineProviders('proxy-providers', proxiesProviderDirectoryName);
+  confineProviders('rule-providers', rulesProviderDirectoryName);
+  injectUnconfinedProviders('proxy-providers', data.injectedProxyProviders);
+  injectUnconfinedProviders('rule-providers', data.injectedRuleProviders);
   rawConfig['profile']['store-selected'] = false;
-  rawConfig['geox-url'] = realPatchConfig.geoXUrl.toJson();
+  rawConfig['geox-url'] = realPatchConfig.geoXUrl.raw;
   rawConfig['global-ua'] = realPatchConfig.globalUa ?? defaultUA;
   if (rawConfig['hosts'] == null) {
     rawConfig['hosts'] = {};
@@ -182,24 +330,31 @@ Future<Map<String, dynamic>> _makeRealProfileTask(
   for (final host in realPatchConfig.hosts.entries) {
     rawConfig['hosts'][host.key] = host.value.splitByMultipleSeparators;
   }
-  if (rawConfig['dns'] == null) {
-    rawConfig['dns'] = {};
+  var rawDns = rawConfig['dns'] is Map
+      ? Map<String, dynamic>.from(rawConfig['dns'] as Map)
+      : <String, dynamic>{};
+  final isEnableDns = rawDns['enable'] == true;
+  const systemDns = 'system://';
+  if (!isEnableDns) {
+    rawDns = mergeDnsOverride(
+      rawDns,
+      baselineDns.overrideJson(baselineDnsOverrideKeys),
+    );
   }
-  final isEnableDns = rawConfig['dns']['enable'] == true;
-  final systemDns = 'system://';
-  if (overrideDns || !isEnableDns) {
-    final dns = switch (!isEnableDns) {
-      true => realPatchConfig.dns.copyWith(
-        nameserver: [...realPatchConfig.dns.nameserver, systemDns],
-      ),
-      false => realPatchConfig.dns,
-    };
-    rawConfig['dns'] = dns.toJson();
-    rawConfig['dns']['nameserver-policy'] = {};
-    for (final entry in dns.nameserverPolicy.entries) {
-      rawConfig['dns']['nameserver-policy'][entry.key] =
-          entry.value.splitByMultipleSeparators;
-    }
+  rawDns = mergeDnsOverride(
+    rawDns,
+    overrides.dns.overrideJson(
+      overrides.dnsOverrideKeys,
+      keepEmpty: data.keepEmptyDnsOverrides,
+    ),
+  );
+  rawConfig['dns'] = rawDns;
+  final ntpOverride = overrides.ntp.overrideJson(overrides.ntpOverrideKeys);
+  if (ntpOverride.isNotEmpty) {
+    final rawNtp = rawConfig['ntp'] is Map
+        ? Map<String, dynamic>.from(rawConfig['ntp'] as Map)
+        : <String, dynamic>{};
+    rawConfig['ntp'] = {...rawNtp, ...ntpOverride};
   }
   if (appendSystemDns) {
     final List<String> nameserver = List<String>.from(
@@ -209,105 +364,182 @@ Future<Map<String, dynamic>> _makeRealProfileTask(
       rawConfig['dns']['nameserver'] = [...nameserver, systemDns];
     }
   }
-  List<String> rules = [];
-  if (rawConfig['rules'] != null) {
-    rules = List<String>.from(rawConfig['rules']);
+  if (data.safeMode) {
+    rawConfig['listeners'] = [];
+    rawConfig['tunnels'] = [];
+    rawConfig['ss-config'] = '';
+    rawConfig['vmess-config'] = '';
+    rawConfig['tuic-server'] = {'enable': false};
+    rawConfig['iptables'] = {'enable': false};
+    rawConfig['dns']['listen'] = '';
+    final rawNtp = rawConfig['ntp'];
+    if (rawNtp is Map) {
+      rawConfig['ntp'] = {
+        ...Map<String, dynamic>.from(rawNtp),
+        NtpOverrideKey.writeToSystem.path: false,
+      };
+    }
   }
-  rawConfig.remove('rules');
-  if (addedRules.isNotEmpty) {
-    final parsedNewRules = addedRules
-        .map((item) => ParsedRule.parseString(item.value))
-        .toList();
-    final hasMatchPlaceholder = parsedNewRules.any(
-      (item) => item.ruleTarget?.toUpperCase() == 'MATCH',
-    );
-    String? replacementTarget;
+  List<String> rules = [];
+  if (data.rules.isEmpty) {
+    if (rawConfig['rules'] != null) {
+      rules = List<String>.from(rawConfig['rules']);
+    }
+    if (addedRules.isNotEmpty) {
+      final hasMatchPlaceholder = addedRules.any(
+        (item) => item.ruleTarget?.toUpperCase() == 'MATCH',
+      );
+      String? replacementTarget = data.matchTarget?.trim();
+      if (replacementTarget?.isEmpty == true) {
+        replacementTarget = null;
+      }
 
-    if (hasMatchPlaceholder) {
-      for (int i = rules.length - 1; i >= 0; i--) {
-        final parsed = ParsedRule.parseString(rules[i]);
-        if (parsed.ruleAction == RuleAction.MATCH) {
-          final target = parsed.ruleTarget;
-          if (target != null && target.isNotEmpty) {
-            replacementTarget = target;
-            break;
+      if (hasMatchPlaceholder && replacementTarget == null) {
+        replacementTarget = lastMatchTarget(rules);
+      }
+      final List<String> finalAddedRules;
+
+      if (replacementTarget?.isNotEmpty == true) {
+        finalAddedRules = [];
+        for (int i = 0; i < addedRules.length; i++) {
+          final parsed = addedRules[i];
+          if (parsed.ruleTarget?.toUpperCase() == 'MATCH') {
+            finalAddedRules.add(
+              parsed.copyWith(ruleTarget: replacementTarget).rawValue,
+            );
+          } else {
+            finalAddedRules.add(addedRules[i].rawValue);
           }
         }
+      } else {
+        finalAddedRules = addedRules.map((e) => e.rawValue).toList();
       }
+      rules = [...finalAddedRules, ...rules];
     }
-    final List<String> finalAddedRules;
-
-    if (replacementTarget?.isNotEmpty == true) {
-      finalAddedRules = [];
-      for (int i = 0; i < parsedNewRules.length; i++) {
-        final parsed = parsedNewRules[i];
-        if (parsed.ruleTarget?.toUpperCase() == 'MATCH') {
-          finalAddedRules.add(
-            parsed.copyWith(ruleTarget: replacementTarget).value,
-          );
-        } else {
-          finalAddedRules.add(addedRules[i].value);
-        }
-      }
-    } else {
-      finalAddedRules = addedRules.map((e) => e.value).toList();
-    }
-    rules = [...finalAddedRules, ...rules];
+  } else {
+    rules = data.rules.map((item) => item.rawValue).toList();
   }
-  rawConfig['rules'] = rules;
-  return Map<String, dynamic>.from(rawConfig);
+  if (data.proxyGroups.isNotEmpty) {
+    rawConfig['proxy-groups'] = data.proxyGroups
+        .map((item) => item.definition)
+        .toList();
+  }
+  // 防 DNS 泄露：只在 profile 没有提供加密 DNS 时才替换
+  // （明文 DNS 会让查询暴露给本地网络）。兜底 DNS 走远程 DoH 并绑定
+  // profile 的默认代理组（matchTarget 来自内核 match-rules），
+  // 查询从节点侧发出，与 V2rayN 的 remote DoH detour=proxy 等价。
+  rawConfig['dns'] = applyDnsLeakProtection(
+    dns: rawConfig['dns'] is Map
+        ? Map<String, dynamic>.from(rawConfig['dns'] as Map)
+        : <String, dynamic>{},
+    overriddenKeys: overrides.dnsOverrideKeys,
+    dnsDetour: resolveDnsDetour(
+      matchTarget: data.matchTarget,
+      rules: rules,
+      proxyGroups: rawConfig['proxy-groups'],
+    ),
+  );
+  rawConfig['rules'] = [...mitm.rules, ...rules];
+  final yaml = await _encodeYaml(Map<String, dynamic>.from(rawConfig));
+  return (yaml: yaml, md5: yaml.toMd5(), counts: configCountsOf(rawConfig));
 }
 
-Future<List<String>> shakingProfileTask(
-  VM2<Iterable<int>, Iterable<int>> data,
-) async {
-  return await compute<
-    VM3<Iterable<int>, Iterable<int>, RootIsolateToken>,
+typedef ShakingStoreArgs = ({
+  Iterable<int> profileIds,
+  Iterable<int> scriptIds,
+  Iterable<String> providerFileNames,
+});
+
+Future<List<String>> shakingProfileTask(ShakingStoreArgs data) async {
+  return compute<
+    ({ShakingStoreArgs args, RootIsolateToken token}),
     List<String>
-  >(_shakingProfileTask, VM3(data.a, data.b, RootIsolateToken.instance!));
+  >(_shakingProfileTask, (args: data, token: RootIsolateToken.instance!));
 }
 
 Future<List<String>> _shakingProfileTask(
-  VM3<Iterable<int>, Iterable<int>, RootIsolateToken> data,
+  ({ShakingStoreArgs args, RootIsolateToken token}) data,
 ) async {
-  final profileIds = data.a;
-  final scriptIds = data.b;
-  final token = data.c;
-  BackgroundIsolateBinaryMessenger.ensureInitialized(token);
-  final profilesDir = Directory(await appPath.profilesPath);
-  final scriptsDir = Directory(await appPath.scriptsDirPath);
-  final providersDir = Directory(await appPath.getProvidersRootPath());
+  BackgroundIsolateBinaryMessenger.ensureInitialized(data.token);
+  return shakeOrphanFiles(
+    profileIds: data.args.profileIds,
+    scriptIds: data.args.scriptIds,
+    providerFileNames: data.args.providerFileNames,
+    profilesDirPath: await appPath.profilesPath,
+    providersDirPath: await appPath.getProvidersRootPath(),
+    providerCacheDirPath: await appPath.providerCacheRootPath,
+    scriptsDirPath: await appPath.scriptsDirPath,
+  );
+}
+
+@visibleForTesting
+List<String> shakeOrphanFiles({
+  required Iterable<int> profileIds,
+  required Iterable<int> scriptIds,
+  required Iterable<String> providerFileNames,
+  required String profilesDirPath,
+  required String providersDirPath,
+  required String providerCacheDirPath,
+  required String scriptsDirPath,
+}) {
   final List<String> targets = [];
   void scanDirectory(
     Directory dir,
-    Iterable<int> baseNames, {
-    bool skipProvidersFolder = false,
+    bool Function(String baseName) isLive, {
+    bool includeDirectories = false,
   }) {
     if (!dir.existsSync()) return;
     final entities = dir.listSync(recursive: false, followLinks: false);
 
     for (final entity in entities) {
-      if (entity is File) {
-        final id = basenameWithoutExtension(entity.path);
-        if (!baseNames.contains(int.tryParse(id))) {
-          targets.add(entity.path);
-        }
-      } else if (skipProvidersFolder && entity is Directory) {
-        if (basename(entity.path) == 'providers') {
-          continue;
-        }
+      final selected =
+          entity is File || (includeDirectories && entity is Directory);
+      if (!selected) {
+        continue;
+      }
+      if (!isLive(basenameWithoutExtension(entity.path))) {
+        targets.add(entity.path);
       }
     }
   }
 
-  scanDirectory(profilesDir, profileIds, skipProvidersFolder: true);
-  scanDirectory(providersDir, profileIds);
-  scanDirectory(scriptsDir, scriptIds);
+  bool Function(String) isLiveId(Iterable<int> ids) =>
+      (baseName) => ids.contains(int.tryParse(baseName));
+
+  scanDirectory(Directory(profilesDirPath), isLiveId(profileIds));
+  scanDirectory(
+    Directory(providersDirPath),
+    isLiveId(profileIds),
+    includeDirectories: true,
+  );
+  scanDirectory(
+    Directory(join(providerCacheDirPath, rulesProviderDirectoryName)),
+    providerFileNames.toSet().contains,
+  );
+  scanDirectory(Directory(scriptsDirPath), isLiveId(scriptIds));
   return targets;
 }
 
+// Best-effort: a legacy url shared by two providers, or any rename failure,
+// just leaves the file to be re-downloaded under the new path.
+void _migrateLegacyProviderFile({
+  required String legacyPath,
+  required String newPath,
+}) {
+  if (legacyPath == newPath || File(newPath).existsSync()) {
+    return;
+  }
+  try {
+    final legacyFile = File(legacyPath);
+    if (legacyFile.existsSync()) {
+      Directory(dirname(newPath)).createSync(recursive: true);
+      legacyFile.renameSync(newPath);
+    }
+  } catch (_) {}
+}
+
 Future<String> encodeLogsTask(List<Log> data) async {
-  return await compute<List<Log>, String>(_encodeLogsTask, data);
+  return compute<List<Log>, String>(_encodeLogsTask, data);
 }
 
 Future<String> _encodeLogsTask(List<Log> data) async {
@@ -318,19 +550,27 @@ Future<String> _encodeLogsTask(List<Log> data) async {
 
 Future<MigrationData> oldToNowTask(Map<String, Object?> data) async {
   final homeDir = await appPath.homeDirPath;
-  return await compute<
-    VM3<Map<String, Object?>, String, String>,
+  return compute<
+    ({Map<String, Object?> configMap, String sourcePath, String targetPath}),
     MigrationData
-  >(_oldToNowTask, VM3(data, homeDir, homeDir));
+  >(_oldToNowTask, (configMap: data, sourcePath: homeDir, targetPath: homeDir));
 }
 
 Future<MigrationData> _oldToNowTask(
-  VM3<Map<String, Object?>, String, String> data,
-) async {
-  final configMap = data.a;
-  final sourcePath = data.b;
-  final targetPath = data.c;
+  ({Map<String, Object?> configMap, String sourcePath, String targetPath}) data,
+) {
+  return migrateLegacyConfig(
+    configMap: data.configMap,
+    sourcePath: data.sourcePath,
+    targetPath: data.targetPath,
+  );
+}
 
+Future<MigrationData> migrateLegacyConfig({
+  required Map<String, Object?> configMap,
+  required String sourcePath,
+  required String targetPath,
+}) async {
   final accessControlMap = configMap['accessControl'];
   final isAccessControl = configMap['isAccessControl'];
   if (accessControlMap != null) {
@@ -345,14 +585,11 @@ Future<MigrationData> _oldToNowTask(
     vpnPropsRaw['accessControlProps'] = vpnPropsRaw['accessControl'];
   }
   configMap['davProps'] = configMap['dav'];
-  final appSettingProps = configMap['appSetting'] as Map? ?? {};
+  final appSettingProps =
+      configMap['appSetting'] as Map<String, dynamic>? ?? {};
   appSettingProps['restoreStrategy'] = appSettingProps['recoveryStrategy'];
   configMap['appSettingProps'] = appSettingProps;
   configMap['proxiesStyleProps'] = configMap['proxiesStyle'];
-  configMap['proxiesStyleProps'] = configMap['proxiesStyle'];
-  // final overwriteMap = configMap['overwrite'] as Map? ?? {};
-  // configMap['overwriteType'] = overwriteMap['type'];
-  // configMap['scriptId'] = overwriteMap['scriptOverwrite'];
   List rawScripts = configMap['scripts'] as List<dynamic>? ?? [];
   if (rawScripts.isEmpty) {
     final scriptPropsJson = configMap['scriptProps'] as Map<String, dynamic>?;
@@ -370,23 +607,23 @@ Future<MigrationData> _oldToNowTask(
       continue;
     }
     final newId = idMap.updateCacheValue(rawScript['id'], () => snowflake.id);
-    final path = _getScriptPath(targetPath, newId.toString());
+    final path = BackupEntries.resolve(targetPath, BackupEntries.script(newId));
     final file = File(path);
     await file.safeWriteAsString(content);
     scripts.add(
       Script(id: newId, label: label, lastUpdateTime: DateTime.now()),
     );
   }
-  List rawRules = configMap['rules'] as List<dynamic>? ?? [];
+  final List rawRules = configMap['rules'] as List<dynamic>? ?? [];
   final List<Rule> rules = [];
-  final List<ProfileRuleLink> links = [];
+  final List<DisabledRule> disabledRules = [];
   for (final rawRule in rawRules) {
     final id = idMap.updateCacheValue(rawRule['id'], () => snowflake.id);
     rawRule['id'] = id;
-    rules.add(Rule.fromJson(rawRule));
-    links.add(ProfileRuleLink(ruleId: id));
+    final value = rawRule['value'] ?? '';
+    rules.add(Rule.parse(value, id: id));
   }
-  List rawProfiles = configMap['profiles'] as List<dynamic>? ?? [];
+  final List rawProfiles = configMap['profiles'] as List<dynamic>? ?? [];
   final List<Profile> profiles = [];
   for (final rawProfile in rawProfiles) {
     final rawId = rawProfile['id'] as String?;
@@ -402,27 +639,16 @@ Future<MigrationData> _oldToNowTask(
         final addedRules = standardOverwrite['addedRules'] as List? ?? [];
         for (final addRule in addedRules) {
           final id = idMap.updateCacheValue(addRule['id'], () => snowflake.id);
-          addRule['id'] = id;
-          rules.add(Rule.fromJson(addRule));
-          links.add(
-            ProfileRuleLink(
-              profileId: profileId,
-              ruleId: id,
-              scene: RuleScene.added,
-            ),
-          );
+          final value = addRule['value'] ?? '';
+          rules.add(Rule.parse(value, id: id).copyWith(profileId: profileId));
         }
         final disabledRuleIds = standardOverwrite['disabledRuleIds'] as List?;
         if (disabledRuleIds != null) {
           for (final disabledRuleId in disabledRuleIds) {
             final newDisabledRuleId = idMap[disabledRuleId];
             if (newDisabledRuleId != null) {
-              links.add(
-                ProfileRuleLink(
-                  profileId: profileId,
-                  ruleId: newDisabledRuleId,
-                  scene: RuleScene.disabled,
-                ),
+              disabledRules.add(
+                DisabledRule(profileId: profileId, ruleId: newDisabledRuleId),
               );
             }
           }
@@ -433,11 +659,20 @@ Future<MigrationData> _oldToNowTask(
         final scriptId = scriptOverwrite['scriptId'] as String?;
         rawProfile['scriptId'] = scriptId != null ? idMap[scriptId] : null;
       }
-      rawProfile['overwriteType'] = overwrite['type'];
+      rawProfile['extendType'] = overwrite['type'] == ExtendType.script.name
+          ? ExtendType.script.name
+          : ExtendType.standard.name;
     }
+    final rawUrl = rawProfile['url'];
+    rawProfile['type'] = rawUrl is String && rawUrl.isNotEmpty ? 'url' : 'file';
 
-    final sourceFile = File(_getProfilePath(sourcePath, rawId));
-    final targetFilePath = _getProfilePath(targetPath, profileId.toString());
+    final sourceFile = File(
+      BackupEntries.resolve(sourcePath, BackupEntries.profile(rawId)),
+    );
+    final targetFilePath = BackupEntries.resolve(
+      targetPath,
+      BackupEntries.profile(profileId),
+    );
     await sourceFile.safeCopy(targetFilePath);
     profiles.add(Profile.fromJson(rawProfile));
   }
@@ -450,163 +685,6 @@ Future<MigrationData> _oldToNowTask(
     profiles: profiles,
     rules: rules,
     scripts: scripts,
-    links: links,
+    disabledRules: disabledRules,
   );
-}
-
-Future<String> backupTask(
-  Map<String, dynamic> configMap,
-  Iterable<String> fileNames,
-) async {
-  return await compute<
-    VM3<Map<String, dynamic>, Iterable<String>, RootIsolateToken>,
-    String
-  >(_backupTask, VM3(configMap, fileNames, RootIsolateToken.instance!));
-}
-
-Future<String> _backupTask<T>(
-  VM3<Map<String, dynamic>, Iterable<String>, RootIsolateToken> args,
-) async {
-  final configMap = args.a;
-  final fileNames = args.b;
-  final token = args.c;
-  BackgroundIsolateBinaryMessenger.ensureInitialized(token);
-  final dbPath = await appPath.databasePath;
-  final configStr = json.encode(configMap);
-  final profilesDir = Directory(await appPath.profilesPath);
-  final scriptsDir = Directory(await appPath.scriptsDirPath);
-  final tempZipFilePath = await appPath.tempFilePath;
-  final tempDBFile = File(await appPath.tempFilePath);
-  final tempConfigFile = File(await appPath.tempFilePath);
-  final dbFile = File(dbPath);
-  if (await dbFile.exists()) {
-    await dbFile.copy(tempDBFile.path);
-  }
-  final encoder = ZipFileEncoder();
-  encoder.create(tempZipFilePath);
-  await tempConfigFile.writeAsString(configStr);
-  await encoder.addFile(tempDBFile, backupDatabaseName);
-  await encoder.addFile(tempConfigFile, configJsonName);
-  if (await profilesDir.exists()) {
-    await encoder.addDirectory(
-      profilesDir,
-      filter: (file, _) {
-        if (!fileNames.contains(basename(file.path))) {
-          return ZipFileOperation.skip;
-        }
-        return ZipFileOperation.include;
-      },
-    );
-  }
-  if (await scriptsDir.exists()) {
-    await encoder.addDirectory(
-      scriptsDir,
-      filter: (file, _) {
-        if (!fileNames.contains(basename(file.path))) {
-          return ZipFileOperation.skip;
-        }
-        return ZipFileOperation.include;
-      },
-    );
-  }
-  encoder.close();
-  await tempConfigFile.safeDelete();
-  await tempDBFile.safeDelete();
-  return tempZipFilePath;
-}
-
-Future<MigrationData> restoreTask() async {
-  return await compute<RootIsolateToken, MigrationData>(
-    _restoreTask,
-    RootIsolateToken.instance!,
-  );
-}
-
-Future<MigrationData> _restoreTask(RootIsolateToken token) async {
-  BackgroundIsolateBinaryMessenger.ensureInitialized(token);
-  final backupFilePath = await appPath.backupFilePath;
-  final restoreDirPath = await appPath.restoreDirPath;
-  final homeDirPath = await appPath.homeDirPath;
-  final zipDecoder = ZipDecoder();
-  final input = InputFileStream(backupFilePath);
-  final archive = zipDecoder.decodeStream(input);
-  final dir = Directory(restoreDirPath);
-  await dir.create(recursive: true);
-  for (final file in archive.files) {
-    final outPath = join(restoreDirPath, posix.normalize(file.name));
-    final outputStream = OutputFileStream(outPath);
-    file.writeContent(outputStream);
-    await outputStream.close();
-  }
-  await input.close();
-  final restoreConfigFile = File(join(restoreDirPath, configJsonName));
-  if (!await restoreConfigFile.exists()) {
-    throw appLocalizations.invalidBackupFile;
-  }
-  final restoreConfigMap =
-      json.decode(await restoreConfigFile.readAsString())
-          as Map<String, Object?>?;
-  final version = restoreConfigMap?['version'] ?? 0;
-  MigrationData migrationData = MigrationData(configMap: restoreConfigMap);
-  if (version == 0 && restoreConfigMap != null) {
-    migrationData = await _oldToNowTask(
-      VM3(restoreConfigMap, restoreDirPath, homeDirPath),
-    );
-    return migrationData;
-  }
-  final backupDatabaseFile = File(join(restoreDirPath, backupDatabaseName));
-  if (!await backupDatabaseFile.exists()) {
-    return migrationData;
-  }
-  final database = Database(
-    driftDatabase(
-      name: 'database',
-      native: DriftNativeOptions(
-        databaseDirectory: () async => Directory(restoreDirPath),
-      ),
-    ),
-  );
-  final results = await Future.wait([
-    database.profilesDao.all().get(),
-    database.scriptsDao.all().get(),
-    database.rules.all().map((item) => item.toRule()).get(),
-    database.profileRuleLinks.all().map((item) => item.toLink()).get(),
-  ]);
-  final profiles = results[0].cast<Profile>();
-  final scripts = results[1].cast<Script>();
-  final profilesMigration = profiles.map(
-    (item) => VM2(
-      _getProfilePath(restoreDirPath, item.id.toString()),
-      _getProfilePath(homeDirPath, item.id.toString()),
-    ),
-  );
-  final scriptsMigration = scripts.map(
-    (item) => VM2(
-      _getScriptPath(restoreDirPath, item.id.toString()),
-      _getScriptPath(homeDirPath, item.id.toString()),
-    ),
-  );
-  await _copyWithMapList([...profilesMigration, ...scriptsMigration]);
-  migrationData = migrationData.copyWith(
-    profiles: profiles,
-    scripts: scripts,
-    rules: results[2].cast<Rule>(),
-    links: results[3].cast<ProfileRuleLink>(),
-  );
-  await database.close();
-  return migrationData;
-}
-
-Future<void> _copyWithMapList(List<VM2<String, String>> copyMapList) async {
-  await Future.wait(
-    copyMapList.map((item) => File(item.a).safeCopy(item.b)).toList(),
-  );
-}
-
-String _getScriptPath(String root, String fileName) {
-  return join(root, 'scripts', '$fileName.js');
-}
-
-String _getProfilePath(String root, String fileName) {
-  return join(root, 'profiles', '$fileName.yaml');
 }

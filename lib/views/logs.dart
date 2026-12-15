@@ -1,13 +1,41 @@
+import 'dart:async';
+
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/controller.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
+import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:super_sliver_list/super_sliver_list.dart';
+
+class LogListController extends ValueNotifier<LogsState> {
+  LogListController() : super(const LogsState());
+
+  void search(String query) {
+    value = value.copyWith(query: query);
+  }
+
+  void setLogs(List<Log> logs) {
+    if (identical(logs, value.logs)) {
+      return;
+    }
+    value = value.copyWith(
+      logs: value.autoScrollToEnd
+          ? logs
+          : retainTrimmedHead(value.logs, logs, pausedMaxLogsLength),
+    );
+  }
+
+  void setAutoScrollToEnd(bool autoScrollToEnd) {
+    value = value.copyWith(autoScrollToEnd: autoScrollToEnd);
+  }
+
+  void resumeAutoScrollToEnd(List<Log> logs) {
+    value = value.copyWith(autoScrollToEnd: true, logs: logs);
+  }
+}
 
 class LogsView extends ConsumerStatefulWidget {
   const LogsView({super.key});
@@ -16,66 +44,63 @@ class LogsView extends ConsumerStatefulWidget {
   ConsumerState<LogsView> createState() => _LogsViewState();
 }
 
-class _LogsViewState extends ConsumerState<LogsView> {
-  final _logsStateNotifier = ValueNotifier<LogsState>(LogsState());
-  late ScrollController _scrollController;
-
-  List<Log> _logs = [];
+class _LogsViewState extends ConsumerState<LogsView>
+    with RouteMotionHoldMixin<LogsView> {
+  final _listController = LogListController();
+  final _filters = RecordFilterController<Log>(facets: logFacets);
+  late final ScrollController _scrollController;
+  late final _physics = FollowEndScrollPhysics(
+    isFollowing: () => _listController.value.autoScrollToEnd,
+  );
 
   @override
   void initState() {
     super.initState();
-    _logs = ref.read(logsProvider).list;
-    _scrollController = ScrollController(initialScrollOffset: double.maxFinite);
-    _logsStateNotifier.value = _logsStateNotifier.value.copyWith(logs: _logs);
-    ref.listenManual(logsProvider.select((state) => state.list), (prev, next) {
-      if (prev != next) {
-        final isEquality = logListEquality.equals(prev, next);
-        if (!isEquality) {
-          _logs = next;
-          updateLogsThrottler();
-        }
-      }
+    _scrollController = sheetScrollController(
+      context,
+      initialScrollOffset: double.maxFinite,
+    );
+    _setLogs(ref.read(logsProvider).list);
+    ref.listenManual(logsProvider.select((state) => state.revision), (_, _) {
+      updateLogsThrottler();
     });
   }
 
-  List<Widget> _buildActions() {
+  List<IconButtonData> _buildActions() {
     return [
-      IconButton(
-        onPressed: () {
-          _handleExport();
-        },
-        icon: const Icon(Icons.save_as_outlined),
+      IconButtonData(
+        glyph: AppGlyphs.export,
+        tooltip: context.appLocalizations.exportLogs,
+        onPressed: _handleExport,
       ),
     ];
   }
 
-  void _onSearch(String value) {
-    _logsStateNotifier.value = _logsStateNotifier.value.copyWith(query: value);
-  }
-
-  void _onKeywordsUpdate(List<String> keywords) {
-    _logsStateNotifier.value = _logsStateNotifier.value.copyWith(
-      keywords: keywords,
-    );
-  }
-
   @override
   void dispose() {
-    _logsStateNotifier.dispose();
+    _listController.dispose();
+    _filters.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
   Future<void> _handleExport() async {
-    final res = await appController.safeRun<bool>(() async {
-      return await appController.exportLogs();
+    final appLocalizations = context.appLocalizations;
+    final res = await globalState.safeRun<bool>(() async {
+      return ref.read(logsProvider.notifier).exportLogs();
     }, title: appLocalizations.exportLogs);
     if (res != true) return;
-    globalState.showMessage(
-      title: appLocalizations.tip,
-      message: TextSpan(text: appLocalizations.exportSuccess),
+    unawaited(
+      dialogs.showAlert(
+        title: appLocalizations.tip,
+        message: TextSpan(text: appLocalizations.exportSuccess),
+      ),
     );
+  }
+
+  void _setLogs(List<Log> logs) {
+    _listController.setLogs(logs);
+    _filters.offer(_listController.value.logs);
   }
 
   void updateLogsThrottler() {
@@ -83,98 +108,92 @@ class _LogsViewState extends ConsumerState<LogsView> {
       if (!mounted) {
         return;
       }
-      final isEquality = logListEquality.equals(
-        _logs,
-        _logsStateNotifier.value.logs,
-      );
-      if (isEquality) {
-        return;
-      }
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _logsStateNotifier.value = _logsStateNotifier.value.copyWith(
-            logs: _logs,
-          );
-        }
-      });
-    }, duration: commonDuration);
+      updateWhenRouteSettled(() => _setLogs(ref.read(logsProvider).list));
+    }, duration: renderThrottleDuration);
   }
 
   @override
   Widget build(BuildContext context) {
-    return CommonScaffold(
-      actions: _buildActions(),
-      onKeywordsUpdate: _onKeywordsUpdate,
-      searchState: AppBarSearchState(onSearch: _onSearch),
-      title: appLocalizations.logs,
-      floatingActionButton: ValueListenableBuilder(
-        valueListenable: _logsStateNotifier,
-        builder: (_, state, _) {
-          final autoScrollToEnd = state.autoScrollToEnd;
-          return FadeRotationScaleBox(
-            child: FloatingActionButton(
-              key: ValueKey(autoScrollToEnd),
-              onPressed: () {
-                _logsStateNotifier.value = _logsStateNotifier.value.copyWith(
-                  autoScrollToEnd: !_logsStateNotifier.value.autoScrollToEnd,
-                );
-              },
-              child: autoScrollToEnd
-                  ? const Icon(Icons.block)
-                  : const Icon(Icons.vertical_align_top),
-            ),
-          );
+    final body = RecordFilterScope(
+      onFilter: _filters.add,
+      child: _buildBody(context),
+    );
+    return ListenableBuilder(
+      listenable: Listenable.merge([_filters, _filters.options]),
+      child: body,
+      builder: (context, body) {
+        final pinned = !ViewScope.isMobileOf(context);
+        return Scaffold(
+          iconActions: _buildActions(),
+          keywords: _filters.keywordsOf(pinned: pinned),
+          menuItems: _filters.menuItems(context, pinned: pinned),
+          searchState: AppBarSearchState(onSearch: _listController.search),
+          title: context.appLocalizations.logs,
+          body: body!,
+        );
+      },
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    final appLocalizations = context.appLocalizations;
+    return ListenableBuilder(
+      listenable: Listenable.merge([_listController, _filters]),
+      builder: (context, _) {
+        final state = _listController.value;
+        final logs = _filters.apply(state.list);
+        return NullStatusSwitcher(
+          isEmpty: logs.isEmpty,
+          isSearching: state.isSearching || _filters.isFiltering,
+          nullStatus: NullStatus(
+            illustration: NullStatusIllustration.logs,
+            label: appLocalizations.nullTip(appLocalizations.logs),
+          ),
+          child: _buildList(context, state, logs),
+        );
+      },
+    );
+  }
+
+  Widget _buildList(BuildContext context, LogsState state, List<Log> logs) {
+    final padding = EdgeInsets.only(
+      top: context.contentTopPadding,
+      bottom: 16 + context.bottomInset,
+    );
+    return Align(
+      alignment: Alignment.topCenter,
+      child: FloatingScrollbar(
+        controller: _scrollController,
+        hintBuilder: (fraction) {
+          final index = (fraction * (logs.length - 1)).round();
+          return logs[index].dateTime;
         },
-      ),
-      body: ValueListenableBuilder<LogsState>(
-        valueListenable: _logsStateNotifier,
-        builder: (context, state, _) {
-          final logs = state.list;
-          if (logs.isEmpty) {
-            return NullStatus(
-              illustration: LogEmptyIllustration(),
-              label: appLocalizations.nullTip(appLocalizations.logs),
-            );
-          }
-          final items = logs
-              .map<Widget>(
-                (log) => LogItem(
-                  key: Key(log.dateTime),
-                  log: log,
-                  onClick: (value) {
-                    context.commonScaffoldState?.addKeyword(value);
-                  },
-                ),
-              )
-              .separated(const Divider(height: 0))
-              .toList();
-          return Align(
-            alignment: Alignment.topCenter,
-            child: ScrollToEndBox(
-              onCancelToEnd: () {
-                _logsStateNotifier.value = _logsStateNotifier.value.copyWith(
-                  autoScrollToEnd: false,
-                );
-              },
-              controller: _scrollController,
-              enable: state.autoScrollToEnd,
-              dataSource: logs,
-              child: CommonScrollBar(
-                controller: _scrollController,
-                child: SuperListView.builder(
-                  physics: NextClampingScrollPhysics(),
-                  reverse: true,
-                  shrinkWrap: true,
-                  controller: _scrollController,
-                  itemBuilder: (_, index) {
-                    return items[index];
-                  },
-                  itemCount: items.length,
-                ),
-              ),
+        child: ScrollToEndBox(
+          onCancelToEnd: () {
+            _listController.setAutoScrollToEnd(false);
+          },
+          onResumeToEnd: () {
+            _listController.resumeAutoScrollToEnd(ref.read(logsProvider).list);
+            _filters.offer(_listController.value.logs);
+          },
+          controller: _scrollController,
+          enable: state.autoScrollToEnd,
+          child: RecordFeedList<Log>(
+            physics: _physics,
+            reverse: true,
+            shrinkWrap: true,
+            controller: _scrollController,
+            padding: padding,
+            items: logs,
+            keyOf: ObjectKey.new,
+            gap: recordListGap,
+            estimatedItemExtent: recordListEstimatedExtent,
+            itemBuilder: (log, _, _) => MemoBuilder(
+              inputs: [log],
+              builder: (_) => LogItem(log: log),
             ),
-          );
-        },
+          ),
+        ),
       ),
     );
   }
@@ -182,40 +201,83 @@ class _LogsViewState extends ConsumerState<LogsView> {
 
 class LogItem extends StatelessWidget {
   final Log log;
-  final Function(String)? onClick;
 
-  const LogItem({super.key, required this.log, this.onClick});
+  const LogItem({super.key, required this.log});
 
   @override
   Widget build(BuildContext context) {
-    return ListItem(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+    final tone = switch (log.logLevel) {
+      LogLevel.warning => RecordTone.warning,
+      LogLevel.error => RecordTone.error,
+      LogLevel.info || LogLevel.debug || LogLevel.silent => RecordTone.neutral,
+    };
+    final payload = log.parsed;
+    return RecordListItem(
       onTap: () {},
-      title: SelectableText(
-        log.payload,
-        style: context.textTheme.bodyLarge?.copyWith(color: log.logLevel.color),
-      ),
-      subtitle: Column(
+      header: RecordHeader(
         children: [
-          SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              CommonChip(
-                onPressed: () {
-                  if (onClick == null) return;
-                  onClick!(log.logLevel.name);
-                },
-                label: log.logLevel.name,
-              ),
-              Text(
-                log.dateTime,
-                style: context.textTheme.bodySmall?.copyWith(
-                  color: context.colorScheme.onSurface.opacity80,
-                ),
-              ),
-            ],
+          RecordTimestamp(log.dateTime),
+          RecordLabel(
+            label: log.logLevel.name,
+            tone: tone,
+            onPressed: () => RecordFilterScope.add(
+              context,
+              RecordFilter(RecordFacetKind.level, log.logLevel.name),
+            ),
           ),
+        ],
+      ),
+      body: _LogBody(payload: payload, errorColor: tone.accentColor(context)),
+    );
+  }
+}
+
+class _LogBody extends StatelessWidget {
+  final LogPayload payload;
+  final Color? errorColor;
+
+  const _LogBody({required this.payload, this.errorColor});
+
+  String get _sourceText => [
+    payload.tag,
+    if (payload.route case final route?) ...[route.source, route.sourceDetail],
+  ].where((text) => text.isNotEmpty).join('  ·  ');
+
+  @override
+  Widget build(BuildContext context) {
+    final styles = RecordTextStyles.of(context);
+    final route = payload.route;
+    if (route == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SelectableText(payload.message, style: styles.primary),
+          if (payload.tag.isNotEmpty)
+            Text(payload.tag, style: styles.secondary),
+        ],
+      );
+    }
+    return SelectableText.rich(
+      TextSpan(
+        children: [
+          TextSpan(text: route.destination, style: styles.title),
+          if (route.error.isNotEmpty)
+            TextSpan(
+              text: '\n${route.error}',
+              style: styles.secondary.copyWith(color: errorColor),
+            ),
+          const TextSpan(text: '\n'),
+          if (route.rule.isNotEmpty) ...[
+            TextSpan(text: route.rule, style: styles.secondary),
+            TextSpan(text: ' \u2192 ', style: styles.secondary.toJetBrainsMono),
+          ],
+          TextSpan(
+            text: route.proxy,
+            style: AppTextStyle.footnote
+                .of(context, emphasized: true)
+                .copyWith(color: context.colorScheme.primary),
+          ),
+          TextSpan(text: '\n$_sourceText', style: styles.secondary),
         ],
       ),
     );

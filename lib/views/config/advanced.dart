@@ -1,14 +1,15 @@
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/models/clash_config.dart';
-import 'package:fl_clash/providers/config.dart';
-import 'package:fl_clash/state.dart';
+import 'package:fl_clash/ui/icons/icons.dart';
+import 'package:fl_clash/ui/ui.dart';
 import 'package:fl_clash/views/config/dns.dart';
+import 'package:fl_clash/views/config/filters.dart';
+import 'package:fl_clash/views/config/icon_sets.dart';
+import 'package:fl_clash/views/config/mitm.dart';
 import 'package:fl_clash/views/config/network.dart';
+import 'package:fl_clash/views/config/providers.dart';
 import 'package:fl_clash/views/config/scripts.dart';
-import 'package:fl_clash/widgets/list.dart';
-import 'package:fl_clash/widgets/scaffold.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:fl_clash/views/profiles/custom/custom_proxies.dart';
+import 'package:flutter/widgets.dart';
 
 import 'rules.dart';
 
@@ -18,70 +19,73 @@ class AdvancedConfigView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final appLocalizations = context.appLocalizations;
-    List<Widget> items = [
+    final items = [
       ListItem.open(
         title: Text(appLocalizations.network),
-        subtitle: Text(appLocalizations.networkDesc),
-        leading: const Icon(Icons.vpn_key),
-        delegate: OpenDelegate(
-          blur: false,
-          widget: BaseScaffold(
-            title: appLocalizations.network,
-            body: const NetworkListView(),
-          ),
+        leading: const GlyphIcon(AppGlyphs.key),
+        widget: BaseScaffold(
+          title: appLocalizations.network,
+          body: const NetworkListView(),
         ),
       ),
       ListItem.open(
-        title: Text('DNS'),
-        subtitle: Text(appLocalizations.dnsDesc),
-        leading: const Icon(Icons.dns),
-        delegate: OpenDelegate(
-          widget: BaseScaffold(
-            title: 'DNS',
-            actions: [
-              Consumer(
-                builder: (_, ref, _) {
-                  return IconButton(
-                    onPressed: () async {
-                      final res = await globalState.showMessage(
-                        title: appLocalizations.reset,
-                        message: TextSpan(text: appLocalizations.resetTip),
-                      );
-                      if (res != true) {
-                        return;
-                      }
-                      ref
-                          .read(patchClashConfigProvider.notifier)
-                          .update((state) => state.copyWith(dns: defaultDns));
-                    },
-                    tooltip: appLocalizations.reset,
-                    icon: const Icon(Icons.replay),
-                  );
-                },
-              ),
-            ],
-            body: const DnsListView(),
-          ),
-          blur: false,
-        ),
+        title: const Text('DNS'),
+        leading: const GlyphIcon(AppGlyphs.dns),
+        widget: const DnsView(),
       ),
       ListItem.open(
         title: Text(appLocalizations.addedRules),
-        subtitle: Text(appLocalizations.controlGlobalAddedRules),
-        leading: const Icon(Icons.library_books),
-        delegate: OpenDelegate(widget: const AddedRulesView(), blur: false),
+        leading: const GlyphIcon(AppGlyphs.rules),
+        widget: const AddedRulesView(),
       ),
       ListItem.open(
         title: Text(appLocalizations.script),
-        subtitle: Text(appLocalizations.overrideScript),
-        leading: const Icon(Icons.rocket, fontWeight: FontWeight.w900),
-        delegate: OpenDelegate(widget: const ScriptsView(), blur: false),
+        leading: const GlyphIcon(AppGlyphs.code),
+        widget: const ScriptsView(),
+      ),
+      if (mitmFeature)
+        ListItem.open(
+          title: Text(appLocalizations.mitm),
+          leading: const GlyphIcon(AppGlyphs.lockOpen),
+          widget: MitmView(isAndroid: system.isAndroid),
+        ),
+    ];
+    final customItems = [
+      ListItem.open(
+        title: Text(appLocalizations.proxies),
+        leading: const GlyphIcon(AppGlyphs.proxies),
+        widget: const CustomProxiesView(),
+      ),
+      ListItem.open(
+        title: Text(appLocalizations.ruleProviders),
+        leading: const GlyphIcon(AppGlyphs.resources),
+        widget: const ClashProvidersView(),
+      ),
+      ListItem.open(
+        title: Text(appLocalizations.filters),
+        leading: const GlyphIcon(AppGlyphs.filter),
+        widget: const FiltersView(),
+      ),
+      ListItem.open(
+        title: Text(appLocalizations.iconSets),
+        leading: const GlyphIcon(AppGlyphs.photos),
+        widget: const IconSetsView(),
       ),
     ];
     return BaseScaffold(
       title: appLocalizations.advancedConfig,
-      body: generateListView(
-        items.separated(const Divider(height: 0)).toList(),
+      body: ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 16).copyWith(
+          top: context.sectionsTopPadding,
+          bottom: 16 + context.bottomInset,
+        ),
+        children: [
+          generateSection(items: items),
+          generateSection(
+            title: appLocalizations.customResources,
+            items: customItems,
+          ),
+        ],
       ),
     );
   }

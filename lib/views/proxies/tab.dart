@@ -1,19 +1,18 @@
 import 'dart:math';
 
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/controller.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/features/v2board/v2board_state.dart';
 import 'package:fl_clash/models/common.dart';
 import 'package:fl_clash/providers/providers.dart';
+import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'card.dart';
 import 'common.dart';
-
-typedef ProxyGroupViewKeyMap =
-    Map<String, GlobalObjectKey<_ProxyGroupViewState>>;
+import 'group_tabs.dart';
 
 class ProxiesTabView extends ConsumerStatefulWidget {
   const ProxiesTabView({super.key});
@@ -27,20 +26,20 @@ class ProxiesTabView extends ConsumerStatefulWidget {
 class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
     with TickerProviderStateMixin {
   TabController? _tabController;
-  final _hasMoreButtonNotifier = ValueNotifier<bool>(false);
-  ProxyGroupViewKeyMap _keyMap = {};
+  final Map<String, ScrollController> _scrollControllers = {};
+  int _columns = 1;
 
   @override
   void initState() {
     super.initState();
+    v2BoardState.addListener(_handleV2BoardChanged);
     ref.listenManual(proxiesTabControllerStateProvider, (prev, next) {
       if (prev == next) {
         return;
       }
-      if (!stringListEquality.equals(prev?.a, next.a)) {
-        _destroyTabController();
-        final groupNames = next.a;
-        final currentGroupName = next.b;
+      if (!stringListEquality.equals(prev?.groupNames, next.groupNames)) {
+        final groupNames = next.groupNames;
+        final currentGroupName = next.currentGroupName;
         final index = groupNames.indexWhere((item) => item == currentGroupName);
         _updateTabController(groupNames.length, index);
       }
@@ -49,98 +48,97 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
 
   @override
   void dispose() {
+    v2BoardState.removeListener(_handleV2BoardChanged);
     _destroyTabController();
+    for (final controller in _scrollControllers.values) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
+  /// 节点池刷新（申请/释放/进入页面）后要重新合并「未申请节点」。
+  void _handleV2BoardChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  ScrollController _scrollControllerOf(String groupName) {
+    return _scrollControllers.putIfAbsent(
+      groupName,
+      () => sheetScrollController(context),
+    );
+  }
+
+  // The page of a dropped group still holds its controller until this frame
+  // unmounts it.
+  void _pruneScrollControllers(List<Group> groups) {
+    final names = {for (final group in groups) group.name};
+    final dropped = [
+      for (final entry in _scrollControllers.entries)
+        if (!names.contains(entry.key)) entry,
+    ];
+    for (final entry in dropped) {
+      _scrollControllers.remove(entry.key);
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => entry.value.dispose(),
+      );
+    }
+  }
+
   void scrollToGroupSelected() {
-    final currentGroupName = appController.getCurrentGroupName();
-    _keyMap[currentGroupName]?.currentState?.scrollToSelected();
+    final group = currentGroup;
+    final controller = _scrollControllers[group?.name];
+    if (group == null || controller == null) {
+      return;
+    }
+    final cardType = ref.read(proxiesTabStateProvider).proxyCardType;
+    final rowOffset = selectedRowOffset(
+      proxies: group.all,
+      selectedProxyName: ref.read(selectedProxyNameProvider(group.name)),
+      columns: _columns,
+      rowExtent: getRowExtent(cardType),
+    );
+    if (rowOffset == null) {
+      return;
+    }
+    animateScrollTo(controller, rowOffset);
   }
 
   Future<void> delayTestCurrentGroup() async {
-    final currentGroupName = appController.getCurrentGroupName();
-    final currentState = _keyMap[currentGroupName]?.currentState;
-    await delayTest(currentState?.currentProxies ?? [], currentState?.testUrl);
+    final group = currentGroup;
+    if (group == null) {
+      return;
+    }
+    await ref
+        .read(proxiesActionProvider.notifier)
+        .delayTestPageGroup(group.name);
   }
 
-  Widget _buildMoreButton() {
-    return Consumer(
-      builder: (_, ref, _) {
-        final isMobileView = ref.watch(isMobileViewProvider);
-        return IconButton(
-          onPressed: _showMoreMenu,
-          icon: isMobileView
-              ? const Icon(Icons.expand_more)
-              : const Icon(Icons.chevron_right),
-        );
-      },
-    );
+  Group? get currentGroup {
+    return _getGroup(_tabController?.index);
   }
 
-  void _showMoreMenu() {
-    showSheet(
-      context: context,
-      props: SheetProps(isScrollControlled: false),
-      builder: (_, type) {
-        return AdaptiveSheetScaffold(
-          type: type,
-          body: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: Consumer(
-              builder: (_, ref, _) {
-                final state = ref.watch(proxiesTabControllerStateProvider);
-                final groupNames = state.a;
-                final currentGroupName = state.b;
-                return SizedBox(
-                  width: double.infinity,
-                  child: Wrap(
-                    alignment: WrapAlignment.center,
-                    runSpacing: 8,
-                    spacing: 8,
-                    children: [
-                      for (final groupName in groupNames)
-                        SettingTextCard(
-                          groupName,
-                          onPressed: () {
-                            final index = groupNames.indexWhere(
-                              (item) => item == groupName,
-                            );
-                            if (index == -1) return;
-                            _tabController?.animateTo(index);
-                            appController.updateCurrentGroupName(groupName);
-                            Navigator.of(context).pop();
-                          },
-                          isSelected: groupName == currentGroupName,
-                        ),
-                    ],
-                  ),
-                );
-              },
-            ),
-          ),
-          title: appLocalizations.proxyGroup,
-        );
-      },
-    );
+  Group? _getGroup(int? index) {
+    final groups = ref.read(proxiesTabStateProvider).groups;
+    if (index == null || index < 0 || index >= groups.length) {
+      return null;
+    }
+    return groups[index];
   }
 
   void _tabControllerListener([int? index]) {
+    final group = _getGroup(index ?? _tabController?.index);
+    if (group == null) {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      int? groupIndex = index;
-      if (groupIndex == -1) {
+      if (!mounted) {
         return;
       }
-      if (groupIndex == null) {
-        final currentIndex = _tabController?.index;
-        groupIndex = currentIndex;
-      }
-      final currentGroups = appController.getCurrentGroups();
-      if (groupIndex == null || groupIndex > currentGroups.length) {
-        return;
-      }
-      final currentGroup = currentGroups[groupIndex];
-      appController.updateCurrentGroupName(currentGroup.name);
+      ref
+          .read(proxiesActionProvider.notifier)
+          .updateCurrentGroupName(group.name);
     });
   }
 
@@ -150,149 +148,125 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
     _tabController = null;
   }
 
+  // An empty group list keeps the previous controller: the outgoing tab bar
+  // still drives it while the empty state animates in.
   void _updateTabController(int length, int index) {
-    _destroyTabController();
     if (length == 0) {
       return;
     }
+    _destroyTabController();
     final realIndex = index == -1 ? 0 : index;
-    _tabController ??= TabController(
+    final controller = TabController(
       length: length,
       initialIndex: realIndex,
       vsync: this,
     );
+    _tabController = controller;
     _tabControllerListener(realIndex);
-    _tabController?.addListener(_tabControllerListener);
+    controller.addListener(_tabControllerListener);
   }
 
   @override
   Widget build(BuildContext context) {
+    final appLocalizations = context.appLocalizations;
     ref.watch(themeSettingProvider.select((state) => state.textScale));
-    final state = ref.watch(proxiesTabStateProvider.select((state) => state));
-    final groups = state.groups;
-    if (groups.isEmpty || _tabController == null) {
-      return NullStatus(
-        illustration: ProxyEmptyIllustration(),
+    final groups = ref.watch(
+      proxiesTabStateProvider.select((state) => state.groups),
+    );
+    final cardType = ref.watch(
+      proxiesTabStateProvider.select((state) => state.proxyCardType),
+    );
+    final proxiesLayout = ref.watch(
+      proxiesStyleSettingProvider.select((state) => state.layout),
+    );
+    final isSearching = ref.watch(
+      queryProvider(
+        QueryTag.proxies,
+      ).select((query) => SearchQuery(query).isNotEmpty),
+    );
+    _pruneScrollControllers(groups);
+    final controller = _tabController;
+    return NullStatusSwitcher(
+      isEmpty: groups.isEmpty || controller == null,
+      isSearching: isSearching,
+      nullStatus: NullStatus(
+        illustration: NullStatusIllustration.proxies,
         label: appLocalizations.nullTip(appLocalizations.proxies),
-      );
-    }
-    _keyMap = {};
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.start,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        NotificationListener<ScrollMetricsNotification>(
-          onNotification: (scrollNotification) {
-            _hasMoreButtonNotifier.value =
-                scrollNotification.metrics.maxScrollExtent > 0;
-            return false;
-          },
-          child: ValueListenableBuilder(
-            valueListenable: _hasMoreButtonNotifier,
-            builder: (_, value, child) {
-              return Stack(
-                alignment: AlignmentDirectional.centerStart,
+      ),
+      child: controller == null
+          ? const SizedBox.shrink()
+          : AppBarClearance(
+              child: Column(
                 children: [
-                  TabBar(
-                    controller: _tabController,
+                  Padding(
                     padding: EdgeInsets.only(
-                      left: 16,
-                      right: 16 + (value ? 16 : 0),
+                      top: context.contentTopPadding - context.appBarInset,
+                      bottom: 16,
                     ),
-                    dividerColor: Colors.transparent,
-                    isScrollable: true,
-                    tabAlignment: TabAlignment.start,
-                    overlayColor: const WidgetStatePropertyAll(
-                      Colors.transparent,
-                    ),
-                    tabs: [
-                      for (final group in groups)
-                        Tab(
-                          child: Builder(
-                            builder: (context) {
-                              return EmojiText(
-                                group.name,
-                                style: DefaultTextStyle.of(context).style,
-                              );
-                            },
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: GroupTabs(
+                            controller: controller,
+                            groups: groups,
                           ),
                         ),
-                    ],
+                        const Padding(
+                          padding: EdgeInsetsDirectional.only(end: 16),
+                          child: _RefreshSubscriptionButton(),
+                        ),
+                      ],
+                    ),
                   ),
-                  if (value) Positioned(right: 0, child: child!),
+                  Expanded(
+                    child: WidthBuilder(
+                      builder: (_, width) {
+                        final columns = getProxiesColumns(
+                          max(width - 32, 0),
+                          proxiesLayout,
+                        );
+                        _columns = columns;
+                        return TabBarView(
+                          controller: controller,
+                          children: [
+                            for (final group in groups)
+                              ProxyGroupView(
+                                key: ValueKey(group.name),
+                                controller: _scrollControllerOf(group.name),
+                                group: group,
+                                columns: columns,
+                                cardType: cardType,
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
                 ],
-              );
-            },
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.centerLeft,
-                  end: Alignment.centerRight,
-                  colors: [
-                    context.colorScheme.surface.opacity10,
-                    context.colorScheme.surface,
-                  ],
-                  stops: const [0.0, 0.1],
-                ),
               ),
-              child: _buildMoreButton(),
             ),
-          ),
-        ),
-        Expanded(
-          child: TabBarView(
-            controller: _tabController,
-            children: [
-              for (final group in groups)
-                ProxyGroupView(
-                  key: _keyMap.updateCacheValue(
-                    group.name,
-                    () => GlobalObjectKey<_ProxyGroupViewState>(group.name),
-                  ),
-                  group: group,
-                  columns: state.columns,
-                  cardType: state.proxyCardType,
-                ),
-            ],
-          ),
-        ),
-      ],
     );
   }
 }
 
-class ProxyGroupView extends ConsumerStatefulWidget {
+class ProxyGroupView extends ConsumerWidget {
   final Group group;
+  final ScrollController controller;
   final int columns;
   final ProxyCardType cardType;
 
   const ProxyGroupView({
     super.key,
     required this.group,
+    required this.controller,
     required this.columns,
     required this.cardType,
   });
 
-  @override
-  ConsumerState<ProxyGroupView> createState() => _ProxyGroupViewState();
-}
-
-class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
-  late final ScrollController _controller;
-
-  List<Proxy> currentProxies = [];
-  String? testUrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = ScrollController();
-  }
-
-  PageStorageKey _getPageStorageKey() {
-    final profile = appController.currentProfile;
+  PageStorageKey _getPageStorageKey(WidgetRef ref) {
+    final profile = ref.read(currentProfileProvider);
     final key =
-        '${profile?.id}_${ScrollPositionCacheKey.proxiesTabList.name}_${widget.group.name}';
+        '${profile?.id}_${ScrollPositionCacheKey.proxiesTabList.name}_${group.name}';
     return ProxiesTabView.pageListStoreMap.updateCacheValue(
       key,
       () => PageStorageKey(key),
@@ -300,59 +274,33 @@ class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
   }
 
   @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void scrollToSelected() {
-    if (_controller.position.maxScrollExtent == 0) {
-      return;
-    }
-    _controller.animateTo(
-      min(
-        16 +
-            getScrollToSelectedOffset(
-              groupName: widget.group.name,
-              proxies: currentProxies,
-            ),
-        _controller.position.maxScrollExtent,
-      ),
-      duration: const Duration(milliseconds: 300),
-      curve: Curves.easeIn,
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final group = widget.group;
+  Widget build(BuildContext context, WidgetRef ref) {
     final proxies = group.all;
-    testUrl = group.testUrl;
-    currentProxies = proxies;
-    return CommonScrollBar(
-      controller: _controller,
+    return Scrollbar(
+      controller: controller,
+      thumbVisibility: true,
       child: GridView.builder(
-        key: _getPageStorageKey(),
-        controller: _controller,
-        padding: const EdgeInsets.only(
-          top: 16,
+        key: _getPageStorageKey(ref),
+        controller: controller,
+        padding: EdgeInsets.only(
           left: 16,
           right: 16,
-          bottom: 96,
+          bottom: 16 + context.bottomInset,
         ),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: widget.columns,
-          mainAxisSpacing: 8,
+          crossAxisCount: columns,
+          mainAxisSpacing: proxyGridSpacing,
           crossAxisSpacing: 8,
-          mainAxisExtent: getItemHeight(widget.cardType),
+          mainAxisExtent: getItemHeight(cardType),
         ),
-        itemCount: currentProxies.length,
+        itemCount: proxies.length,
+        addAutomaticKeepAlives: false,
         itemBuilder: (_, index) {
-          final proxy = currentProxies[index];
+          final proxy = proxies[index];
           return ProxyCard(
             testUrl: group.testUrl,
             groupType: group.type,
-            type: widget.cardType,
+            type: cardType,
             proxy: proxy,
             groupName: group.name,
           );
@@ -362,63 +310,57 @@ class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
   }
 }
 
-class DelayTestButton extends StatefulWidget {
-  final Future Function() onClick;
-
-  const DelayTestButton({super.key, required this.onClick});
+/// 代理页顶部的「更新订阅」按钮：Dawn 专属订阅的 TOTP 签名只有 2 分钟有效，
+/// 点这里重新签发 URL 并重新导入 profile。
+class _RefreshSubscriptionButton extends StatefulWidget {
+  const _RefreshSubscriptionButton();
 
   @override
-  State<DelayTestButton> createState() => _DelayTestButtonState();
+  State<_RefreshSubscriptionButton> createState() =>
+      _RefreshSubscriptionButtonState();
 }
 
-class _DelayTestButtonState extends State<DelayTestButton>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-  late Animation<double> _animation;
+class _RefreshSubscriptionButtonState
+    extends State<_RefreshSubscriptionButton> {
+  bool _busy = false;
 
-  Future<void> _healthcheck() async {
-    if (_controller.isAnimating) {
+  Future<void> _refresh() async {
+    if (_busy || !v2BoardState.hasSession) {
       return;
     }
-    _controller.forward();
-    await widget.onClick();
-    if (mounted) {
-      _controller.reverse();
+    setState(() => _busy = true);
+    try {
+      await v2BoardState.refreshSubscribe();
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 400),
-    );
-    _animation = Tween<double>(begin: 1.0, end: 0.0).animate(
-      CurvedAnimation(parent: _controller, curve: Curves.easeInOutBack),
-    );
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller.view,
-      builder: (_, child) {
-        return FadeTransition(
-          opacity: _animation,
-          child: ScaleTransition(scale: _animation, child: child),
-        );
-      },
-      child: CommonFloatingActionButton(
-        onPressed: _healthcheck,
-        label: appLocalizations.delayTest,
-        icon: const Icon(Icons.network_ping),
+    final colorScheme = context.colorScheme;
+    return Card(
+      shape: AppShape.full,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      onPressed: _busy ? null : _refresh,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GlyphIcon(
+            AppGlyphs.sync,
+            size: 16,
+            color: colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            _busy ? '更新中…' : '更新订阅',
+            style: AppTextStyle.subheadline
+                .of(context, emphasized: true)
+                .copyWith(color: colorScheme.onSurfaceVariant),
+          ),
+        ],
       ),
     );
   }
