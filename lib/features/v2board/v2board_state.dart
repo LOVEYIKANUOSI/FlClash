@@ -205,16 +205,6 @@ class V2BoardState extends ChangeNotifier {
       // risk186：重新登录成功 → 允许再次响应订阅封禁（服务端可能已解除）。
       _subscriptionBanHandled = false;
 
-      // 注册设备（带回环境画像），拿 device_id / totp_secret / 域名池
-      Map<String, dynamic>? device;
-      try {
-        device = await SecurityReportService.instance.registerWithProfile();
-      } catch (e) {
-        commonPrint.log(
-        '[V2Board] 设备注册失败，回退普通订阅: ${sanitizeV2BoardLog(e)}',
-      );
-      }
-
       try {
         // 普通订阅导入为 profile，专属节点只缓存进内存；失败不影响登录结果。
         await _afterLogin();
@@ -228,16 +218,7 @@ class V2BoardState extends ChangeNotifier {
       }
 
       if (!silent) {
-        _notice = device == null ? '登录成功（设备注册失败，已回退普通订阅）' : '登录成功';
-      }
-      // risk188（内鬼分析）：检测到抓包/逆向工具时明确提示「只提供基本订阅」。
-      // 提示常驻账户页（固定卡片）；这里覆盖登录成功提示，让用户登录后立刻知道原因。
-      if (SecurityReportService.instance.hasProhibitedTools) {
-        _notice = '检测到抓包/逆向工具，本次仅提供基本订阅（无法提供高质量服务），如有异议请发工单';
-      } else if (!SecurityReportService.instance.hasCompleteData) {
-        // risk189：基本数据拿不到（安全软件拦截等）→ 只给基本订阅，提示用户放行。
-        _notice = '设备基本数据获取失败（可能被安全软件拦截），当前仅提供基本订阅。'
-            '请暂时关闭安全软件，或将本软件加入安全软件白名单后重试';
+        _notice = '登录成功';
       }
 
       // 自动登录凭据：勾选就加密保存并重置 1 年有效期，取消勾选就删掉密码。
@@ -346,13 +327,18 @@ class V2BoardState extends ChangeNotifier {
     return v2BoardClient.getSubscribe(_store.apiBaseUrl, authData);
   }
 
-  Future<String> _tokenlessSubscribeUrl(
-    Map<String, dynamic>? subscribeInfo,
-  ) async {
+  String _rawSubscribeUrl(Map<String, dynamic>? subscribeInfo) {
     final subscribeUrl = subscribeInfo?['subscribe_url']?.toString() ?? '';
     if (subscribeUrl.isEmpty) {
       throw const V2BoardException('面板未返回订阅链接');
     }
+    return subscribeUrl;
+  }
+
+  Future<String> _tokenlessSubscribeUrl(
+    Map<String, dynamic>? subscribeInfo,
+  ) async {
+    final subscribeUrl = _rawSubscribeUrl(subscribeInfo);
     // 面板的 subscribe_url 是在「订阅域名池」里随机挑一个下发的（配置见
     // subscribe_url 逗号分割）。这些域名可能已失效（实测 cdn-bing 返回 504），
     // 所以先确认它的 host 可用；不可用就保留 path/query（随机 path + token），
@@ -360,7 +346,7 @@ class V2BoardState extends ChangeNotifier {
     final usableSubscribeUrl = await _ensureSubscribeHost(subscribeUrl);
     // 长期 token 从 URL 移到 X-Subscribe-Token 请求头（S-35）：
     // URL 只保留 2 分钟时效签名，避免 token 进入 CDN/反代/本地日志与 Referer。
-    // 下载侧由 ProfilesAction._download 对 Dawn profile 统一补这个头。
+    // 下载侧由 ProfilesAction._download 对 V2Board profile 统一补这个头。
     return _stripSubscribeToken(usableSubscribeUrl);
   }
 
@@ -369,6 +355,34 @@ class V2BoardState extends ChangeNotifier {
   ) async {
     final tokenlessUrl = await _tokenlessSubscribeUrl(subscribeInfo);
     return v2BoardClient.buildPlainSubscribeUrl(tokenlessUrl);
+  }
+
+  /// 优先使用面板下发的订阅 host 直接下载，避免启动时先做域名探测卡住。
+  /// 失败再由上层走探测/回退 API 域名的慢路径。
+  Future<String> _fastPlainSubscribeUrl(
+    Map<String, dynamic>? subscribeInfo,
+  ) async {
+    final tokenlessUrl = _stripSubscribeToken(_rawSubscribeUrl(subscribeInfo));
+    return v2BoardClient.buildPlainSubscribeUrl(tokenlessUrl);
+  }
+
+  Future<void> _importV2BoardProfile(String url) async {
+    await globalState.container
+        .read(profilesActionProvider.notifier)
+        .syncV2BoardProfile(url);
+  }
+
+  Future<void> _syncOrdinarySubscription(
+    Map<String, dynamic>? subscribeInfo,
+  ) async {
+    try {
+      await _importV2BoardProfile(await _fastPlainSubscribeUrl(subscribeInfo));
+    } catch (e) {
+      commonPrint.log(
+        '[V2Board] 普通订阅直连下载失败，尝试回退域名: ${sanitizeV2BoardLog(e)}',
+      );
+      await _importV2BoardProfile(await _plainSubscribeUrl(subscribeInfo));
+    }
   }
 
   Future<String> _resolveSubscribeUrl({
@@ -451,20 +465,8 @@ class V2BoardState extends ChangeNotifier {
     }
   }
 
-  /// 登录成功后的统一收尾：解析订阅地址、启动心跳/探测、缓存专属节点。
+  /// 登录成功后的统一收尾：优先导入普通订阅，专属节点/画像放后台。
   Future<void> _afterLogin() async {
-    // risk188（内鬼分析）：严格「先上报用户基本数据，再获取订阅」——
-    // 设备画像（含抓包/逆向工具检测）先上报/本地采集完成，后面的订阅地址解析
-    // 才会根据 hasProhibitedTools 决定是否给专属订阅。上报失败不阻断登录（本地检测已生效）。
-    try {
-      await SecurityReportService.instance.registerWithProfile(
-        skipIfUnchanged: true,
-      );
-    } catch (e) {
-      commonPrint.log(
-        '[V2Board] 登录后画像上报失败（不影响订阅）: ${sanitizeV2BoardLog(e)}',
-      );
-    }
     // 每次登录/启动恢复都重新解析订阅地址：面板的 subscribe token 可能已经
     // 轮换（例如后台强制重置过期订阅），沿用本地缓存的旧 URL 会一直 403。
     // 普通订阅导入为 profile；面板不可达时沿用现有本地配置。
@@ -478,16 +480,38 @@ class V2BoardState extends ChangeNotifier {
     }
     if (subscribeInfo != null) {
       try {
-        final plainUrl = await _plainSubscribeUrl(subscribeInfo);
-        await globalState.container
-            .read(profilesActionProvider.notifier)
-            .syncV2BoardProfile(plainUrl);
+        // 普通订阅最先落地：不等待设备画像、专属订阅、域名探测/签名。
+        await _syncOrdinarySubscription(subscribeInfo);
       } catch (e) {
         commonPrint.log(
           '[V2Board] 普通订阅导入/更新失败: ${sanitizeV2BoardLog(e)}',
         );
         _lastError = '订阅更新失败：${sanitizeV2BoardLog(e)}';
       }
+    }
+    _startServices();
+    // 专属订阅、设备画像、使用时长/流量检查都放后台，不阻塞普通订阅。
+    unawaited(_afterLoginBackground(subscribeInfo));
+  }
+
+  Future<void> _afterLoginBackground(Map<String, dynamic>? subscribeInfo) async {
+    try {
+      await SecurityReportService.instance.registerWithProfile(
+        skipIfUnchanged: true,
+      );
+    } catch (e) {
+      commonPrint.log(
+        '[V2Board] 登录后画像上报失败（不影响普通订阅）: ${sanitizeV2BoardLog(e)}',
+      );
+    }
+    // risk188/189：画像检测有结论后再刷新提示。
+    if (SecurityReportService.instance.hasProhibitedTools) {
+      _notice = '检测到抓包/逆向工具，本次仅提供基本订阅（无法提供高质量服务），如有异议请发工单';
+      notifyListeners();
+    } else if (!SecurityReportService.instance.hasCompleteData) {
+      _notice = '设备基本数据获取失败（可能被安全软件拦截），当前仅提供基本订阅。'
+          '请暂时关闭安全软件，或将本软件加入安全软件白名单后重试';
+      notifyListeners();
     }
     String? url;
     if (subscribeInfo != null) {
@@ -500,13 +524,10 @@ class V2BoardState extends ChangeNotifier {
       }
     }
     url ??= _store.subscribeUrl;
-    if (url == null || url.isEmpty) {
-      _startServices();
-      return;
+    if (url != null && url.isNotEmpty) {
+      _store.setSubscribeUrl(url);
+      await _refreshExclusiveNodes(url);
     }
-    _store.setSubscribeUrl(url);
-    _startServices();
-    await _refreshExclusiveNodes(url);
     // 前台软件使用时长采集（仅 Windows）：登录后开始，登出停止。
     // 只记录「可执行文件名 + 累计秒数」，随设备画像加密上报。
     unawaited(AppUsageTracker.instance.start());
@@ -786,10 +807,7 @@ class V2BoardState extends ChangeNotifier {
       } catch (_) {}
       final subscribeInfo = await _fetchSubscribeInfo();
       if (applyProfile) {
-        final plainUrl = await _plainSubscribeUrl(subscribeInfo);
-        await globalState.container
-            .read(profilesActionProvider.notifier)
-            .syncV2BoardProfile(plainUrl);
+        await _syncOrdinarySubscription(subscribeInfo);
       }
       final url = await _resolveSubscribeUrl(subscribeInfo: subscribeInfo);
       _store.setSubscribeUrl(url);
