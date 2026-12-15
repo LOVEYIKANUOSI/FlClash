@@ -4,6 +4,14 @@ import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/views/dashboard/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 
+/// 2026-12-12 用户要求隐藏的仪表盘卡片（界面不显示、编辑页也不列出）。
+const hiddenDashboardWidgets = <DashboardWidget>{
+  DashboardWidget.serviceStatus,
+  DashboardWidget.proxyGroups,
+  DashboardWidget.connectionStats,
+  DashboardWidget.memoryInfo,
+};
+
 extension DashboardWidgetView on DashboardWidget {
   Widget get card => switch (this) {
     DashboardWidget.currentOutbound => const CurrentOutboundCard(),
@@ -11,12 +19,13 @@ extension DashboardWidgetView on DashboardWidget {
     DashboardWidget.outboundMode => const OutboundModeCard(),
     DashboardWidget.vpnButton => const VpnCard(),
     DashboardWidget.networkTakeover => const NetworkTakeoverCard(),
-    DashboardWidget.serviceStatus => const ServiceStatusCard(),
+    DashboardWidget.serviceStatus => const SizedBox.shrink(),
     DashboardWidget.profiles => const ProfilesCard(),
-    DashboardWidget.proxyGroups => const ProxyGroupsCard(),
-    DashboardWidget.connectionStats => const ConnectionStatsCard(),
+    // 2026-12-12 用户要求：策略组/连接统计/内存信息不在界面显示。
+    DashboardWidget.proxyGroups => const SizedBox.shrink(),
+    DashboardWidget.connectionStats => const SizedBox.shrink(),
     DashboardWidget.intranetIp => const IntranetIpCard(),
-    DashboardWidget.memoryInfo => const MemoryInfo(),
+    DashboardWidget.memoryInfo => const SizedBox.shrink(),
   };
 
   Glyph get glyph => switch (this) {

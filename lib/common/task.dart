@@ -110,6 +110,47 @@ String? lastMatchTarget(List<String> rules) {
   return null;
 }
 
+/// DNS 出口绑定的代理组/节点名（V2rayN `detour: proxy` 的等价物）。
+///
+/// 优先 MATCH 兜底规则的目标 —— 那就是流量默认交给的组，DNS 从同一个组
+/// 出去，解析器地理位置与出口一致；自定义 profile 再退而扫描策略组。
+/// 都没有时返回 null，由防泄露逻辑退回 `respect-rules`。
+String? resolveDnsDetour({
+  String? matchTarget,
+  List<String> rules = const [],
+  Object? proxyGroups,
+}) {
+  final fromMatch = sanitizeDnsDetour(matchTarget);
+  if (fromMatch != null) {
+    return fromMatch;
+  }
+  final fromRules = sanitizeDnsDetour(lastMatchTarget(rules));
+  if (fromRules != null) {
+    return fromRules;
+  }
+  if (proxyGroups is List) {
+    const groupTypes = {
+      'select',
+      'url-test',
+      'fallback',
+      'load-balance',
+      'relay',
+    };
+    for (final group in proxyGroups) {
+      if (group is! Map) continue;
+      final type = group['type'];
+      if (type is! String || !groupTypes.contains(type.toLowerCase())) {
+        continue;
+      }
+      final name = sanitizeDnsDetour(group['name'] as String?);
+      if (name != null) {
+        return name;
+      }
+    }
+  }
+  return null;
+}
+
 Future<RealProfile> makeRealProfileTask(MakeRealProfileState data) async {
   return compute<MakeRealProfileState, RealProfile>(_makeRealProfileTask, data);
 }
@@ -381,12 +422,19 @@ Future<RealProfile> _makeRealProfileTask(MakeRealProfileState data) async {
         .toList();
   }
   // 防 DNS 泄露：只在 profile 没有提供加密 DNS 时才替换
-  // （明文 DNS 会让查询暴露给本地网络）。
+  // （明文 DNS 会让查询暴露给本地网络）。兜底 DNS 走远程 DoH 并绑定
+  // profile 的默认代理组（matchTarget 来自内核 match-rules），
+  // 查询从节点侧发出，与 V2rayN 的 remote DoH detour=proxy 等价。
   rawConfig['dns'] = applyDnsLeakProtection(
     dns: rawConfig['dns'] is Map
         ? Map<String, dynamic>.from(rawConfig['dns'] as Map)
         : <String, dynamic>{},
     overriddenKeys: overrides.dnsOverrideKeys,
+    dnsDetour: resolveDnsDetour(
+      matchTarget: data.matchTarget,
+      rules: rules,
+      proxyGroups: rawConfig['proxy-groups'],
+    ),
   );
   rawConfig['rules'] = [...mitm.rules, ...rules];
   final yaml = await _encodeYaml(Map<String, dynamic>.from(rawConfig));

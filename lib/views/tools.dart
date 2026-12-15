@@ -18,6 +18,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'config/advanced.dart';
+import 'client_repair.dart';
 import 'developer.dart';
 import 'disclaimer.dart';
 import 'theme.dart';
@@ -43,6 +44,7 @@ class _ToolViewState extends ConsumerState<ToolsView> {
     return generateSection(
       title: context.appLocalizations.other,
       items: [
+        const _ClientRepairItem(),
         const _DawnAccountItem(),
         const _AdvancedModeItem(),
         const _LogoutItem(),
@@ -223,6 +225,20 @@ class _DisclaimerItem extends StatelessWidget {
       leading: const GlyphIcon(AppGlyphs.gavel),
       title: Text(context.appLocalizations.disclaimer),
       widget: const DisclaimerView(),
+    );
+  }
+}
+
+class _ClientRepairItem extends StatelessWidget {
+  const _ClientRepairItem();
+
+  @override
+  Widget build(BuildContext context) {
+    return ListItem.open(
+      leading: const GlyphIcon(AppGlyphs.wrench),
+      title: const Text('客户端修复'),
+      subtitle: const Text('IPv6 节点无法使用等问题的一键修复'),
+      widget: const ClientRepairView(),
     );
   }
 }

@@ -211,7 +211,10 @@ class PanelEndpoint {
       case DioExceptionType.unknown:
         return true;
       case DioExceptionType.badResponse:
-        return (error.response?.statusCode ?? 0) >= 500;
+        // 403 也重试：Cloudflare 托管挑战/域名层拦截会返回 403 HTML，
+        // 换个域名通常能通（2026-12-12：activeDomain 被挑战导致心跳静默失败）。
+        return (error.response?.statusCode ?? 0) >= 500 ||
+            error.response?.statusCode == 403;
       case DioExceptionType.cancel:
       case DioExceptionType.badCertificate:
         return false;
@@ -241,7 +244,9 @@ class PanelFailoverInterceptor extends Interceptor {
     ResponseInterceptorHandler handler,
   ) async {
     final status = response.statusCode ?? 0;
-    if (status >= 500) {
+    // 403 也换通道：CF 托管挑战返回的 403 HTML 不是业务错误，
+    // 换域名/走代理可能能通（2026-12-12 修复）。
+    if (status >= 500 || status == 403) {
       // 面板源站故障（容器挂了 / CF 502）也换通道：换域名或走代理可能能通。
       final synthetic = DioException(
         requestOptions: response.requestOptions,

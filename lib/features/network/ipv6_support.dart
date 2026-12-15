@@ -232,9 +232,53 @@ class Ipv6Support {
     }
   }
 
-  /// 启动后的后台检查：只记录日志，不弹 UAC（等用户真正测试/使用节点时再提权）。
+  /// 启动后的后台检查：本机没有全局 IPv6 且系统层面被禁用时，自动提权开启
+  /// （用户 2026-12-12 要求：启动就自动打开 IPv6，不再等测速/用节点）。
+  ///
+  /// 原本就开着时 `ensureEnabled` 立即返回，不会弹 UAC。
   void checkAfterStart() {
-    unawaited(_probeSilently());
+    unawaited(_ensureSystemIpv6AtStart());
+  }
+
+  /// 延迟测试失败时调用（2026-12-14 用户要求：IPv6 节点测速失败时再次开启）。
+  ///
+  /// 用户可能在使用中把网卡 IPv6 关了，导致所有 IPv6 节点测速超时；这里
+  /// 只有本机确实没有全局 IPv6 地址时才尝试重新开启（有地址说明是节点/
+  /// 网络问题，不能因为测速失败反复重绑网卡）。30 秒防抖 + 每进程最多 3 次，
+  /// 避免批量测速时反复弹 UAC。
+  void onDelayFailure() {
+    unawaited(_onDelayFailure());
+  }
+
+  DateTime? _lastDelayFailureAt;
+  int _delayFailureTries = 0;
+
+  Future<void> _onDelayFailure() async {
+    if (!system.isWindows) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastDelayFailureAt != null &&
+        now.difference(_lastDelayFailureAt!) < const Duration(seconds: 30)) {
+      return;
+    }
+    if (_delayFailureTries >= 3) {
+      return;
+    }
+    _lastDelayFailureAt = now;
+    _delayFailureTries++;
+    final result = await probe(force: true);
+    if (result.systemEnabled) {
+      // 本机 IPv6 正常：测速失败是节点或网络问题，不动系统设置。
+      return;
+    }
+    // 允许重新尝试（启动时那次可能已被用户拒绝/网络尚未就绪）。
+    SystemIpv6.instance.resetAttempt();
+    final enabled = await SystemIpv6.instance.ensureEnabled();
+    if (enabled) {
+      await probe(force: true);
+      _showNoticeOnce('检测到系统 IPv6 被关闭，已自动重新开启，请重新测速');
+    }
   }
 
   /// 记录当前进程是否以管理员运行（排查系统 IPv6/网卡操作失败时用）。
@@ -250,13 +294,22 @@ class Ipv6Support {
     commonPrint.log('[IPv6] 管理员权限: $elevated');
   }
 
-  Future<void> _probeSilently() async {
+  Future<void> _ensureSystemIpv6AtStart() async {
     enforce();
+    // 系统层检查与地址探测解耦：网卡上可能还残留旧的 IPv6 地址（例如刚改过
+    // 注册表、地址尚未过期），只看 `probe()` 会误判「系统已启用」而跳过开启。
+    // ensureEnabled() 内部先 inspect 系统层；本来就启用会立即返回、不会弹 UAC。
+    if (system.isWindows) {
+      final enabled = await SystemIpv6.instance.ensureEnabled();
+      if (enabled) {
+        await probe(force: true);
+      }
+    }
     final result = await probe();
     if (!result.systemEnabled) {
-      commonPrint.log('[IPv6] 启动检查：未检测到本机 IPv6 地址');
-    } else if (!result.reachable) {
-      commonPrint.log('[IPv6] 启动检查：外网探测目标均不可达（本机仍有全局地址）');
+      commonPrint.log('[IPv6] 启动检查：本机未检测到全局 IPv6 地址');
+    } else {
+      commonPrint.log('[IPv6] 启动检查：系统 IPv6 已启用');
     }
   }
 

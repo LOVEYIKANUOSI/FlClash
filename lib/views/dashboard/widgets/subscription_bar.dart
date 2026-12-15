@@ -1,5 +1,6 @@
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/features/v2board/v2board_state.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
@@ -75,9 +76,19 @@ class SubscriptionBar extends ConsumerWidget {
             DashboardIconButton(
               glyph: AppGlyphs.sync,
               tooltip: appLocalizations.update,
-              onPressed: () => ref
-                  .read(profilesActionProvider.notifier)
-                  .updateProfile(profile, showLoading: true),
+              onPressed: () async {
+                // 「更新订阅」= 普通订阅 + 专属节点一起刷新。
+                // 专属节点只存在内存（ExclusiveNodesStore），不先刷新的话
+                // 这次更新只会换掉普通节点、专属节点还停在旧状态。
+                if (V2BoardState.instance.hasSession) {
+                  await V2BoardState.instance.refreshExclusiveNodes(
+                    applyProfile: false,
+                  );
+                }
+                await ref
+                    .read(profilesActionProvider.notifier)
+                    .updateProfile(profile, showLoading: true);
+              },
             ),
           if (switchable)
             DashboardIconButton(

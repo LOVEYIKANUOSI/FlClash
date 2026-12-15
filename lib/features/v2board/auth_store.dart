@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:fl_clash/common/credential_cipher.dart';
+import 'package:fl_clash/common/http.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -78,6 +79,21 @@ class AuthStore {
 
   Future<void> init() async {
     _prefs ??= await SharedPreferences.getInstance();
+    syncDirectHosts();
+  }
+
+  /// 把面板 API / 域名池域名同步进全局 HttpOverrides 的直连白名单。
+  ///
+  /// 面板请求绝不能走内核代理（2026-12-09 事故）：走代理时节点切换/故障会让
+  /// mihomo 返回 502/空响应，客户端判定「登录失败」并掉登录；更糟的是此时
+  /// 连不上面板，无法自愈。域名探测 / 更新清单同理。
+  void syncDirectHosts() {
+    final panelHost = Uri.tryParse(panelUrl)?.host;
+    FlClashHttpOverrides.setDirectHosts(<String?>[
+      panelHost,
+      activeDomain,
+      ...domainPool,
+    ]);
   }
 
   /// 用户填写的面板地址；没填过就用默认生产入口。
@@ -235,6 +251,7 @@ class AuthStore {
     await _writeSecret(_authDataKey, authData);
     await _writeSecret(_tokenKey, token);
     _subscribeUrl = subscribeUrl;
+    syncDirectHosts();
   }
 
   void setSubscribeUrl(String url) {
@@ -286,6 +303,7 @@ class AuthStore {
     } else {
       await prefs.setStringList(_domainPoolKey, usablePool);
     }
+    syncDirectHosts();
   }
 
   /// 只清会话与设备信息，保留面板地址/邮箱（登录页可以回填）。
@@ -302,6 +320,7 @@ class AuthStore {
     await prefs.remove(_domainPoolKey);
     await prefs.remove(_heartbeatIntervalKey);
     _subscribeUrl = null;
+    syncDirectHosts();
   }
 
   Future<void> clear() async {

@@ -1273,9 +1273,13 @@ const _proxyVariants = <String, Map<String, YamlSchema>>{
 
 const _proxy = YamlSchema.map(_proxyCommon, variants: _proxyVariants);
 
+/// 延迟探测地址：节点端对 cp.cloudflare.com 整体豁免流量统计。
+/// 与 lib/common/constant.dart 的 defaultTestUrl 保持一致（本文件不 import common）。
+const _latencyProbeUrl = 'http://cp.cloudflare.com/generate_204';
+
 const _healthCheck = YamlSchema.map({
   'enable': _bool,
-  'url': YamlSchema.scalar(['https://www.gstatic.com/generate_204']),
+  'url': YamlSchema.scalar([_latencyProbeUrl]),
   'interval': _str,
   'timeout': _str,
   'lazy': _bool,
@@ -1288,7 +1292,7 @@ const _proxyGroupFields = {
   'proxies': YamlSchema.list(_policy),
   'use': YamlSchema.list(YamlSchema.of(YamlScalar.proxyProvider)),
   'use-position': YamlSchema.dict(_str),
-  'url': YamlSchema.scalar(['https://www.gstatic.com/generate_204']),
+  'url': YamlSchema.scalar([_latencyProbeUrl]),
   'interval': _str,
   'lazy': _bool,
   'timeout': _str,

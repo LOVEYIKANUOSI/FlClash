@@ -160,6 +160,10 @@ class Bootstrap {
     // IPv6 强制开启（产品要求，客户端不提供开关）。
     Ipv6Support.instance.enforce();
     Ipv6Support.instance.logElevation();
+    // 启动即检查系统 IPv6：被禁用时自动 UAC 提权开启（2026-12-12）。
+    // 不能只放在 setup.setRunning：启动时恢复内核走的是 _run 路径，
+    // 不会经过 setRunning，旧实现因此完全没有检查过 IPv6。
+    Ipv6Support.instance.checkAfterStart();
     // 系统 DNS 接管自愈：上次被强杀/崩溃可能把系统 DNS 留在 127.0.0.1 而
     // 内核已不在 → 全机解析失败。这里检测到该组合就恢复 DHCP。
     unawaited(SystemDnsProtection.instance.recoverIfStale());

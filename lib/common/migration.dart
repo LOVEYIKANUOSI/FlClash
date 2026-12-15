@@ -91,13 +91,14 @@ class Migration {
 
   /// One-off setting changes for upgrades, apart from [currentVersion], which
   /// backups carry and an older app refuses when it is newer than its own.
-  static const upgradeVersion = 4;
+  static const upgradeVersion = 5;
 
   static const Map<int, Config Function(Config config)> _upgrades = {
     1: _resetThemeColors,
     2: _keepGlassLook,
     3: _followSystemColors,
     4: _turnOffSidebarBlur,
+    5: _switchLatencyProbeUrl,
   };
 
   Future<Config> run() async {
@@ -237,6 +238,18 @@ Config _followSystemColors(Config config) {
 // Releases stored sidebar blur on while its switch stayed hidden.
 Config _turnOffSidebarBlur(Config config) =>
     config.copyWith(themeProps: config.themeProps.copyWith(sidebarBlur: false));
+
+// 延迟探测地址换成 Cloudflare 专用端点：节点端对该域名整体豁免流量统计，
+// 避免「只是测延迟」也被算成用户流量。只迁移仍停留在旧默认值的用户，
+// 用户自己填过的地址保持不动。
+Config _switchLatencyProbeUrl(Config config) {
+  if (config.patchClashConfig.testUrl != legacyTestUrl) {
+    return config;
+  }
+  return config.copyWith(
+    patchClashConfig: config.patchClashConfig.copyWith(testUrl: defaultTestUrl),
+  );
+}
 
 bool _isV0(Map<String, Object?>? configMap) =>
     configMap?['proxiesStyle'] != null;

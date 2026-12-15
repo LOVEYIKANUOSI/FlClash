@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -15,7 +16,11 @@ import 'package:fl_clash/common/common.dart';
 /// - AES-256-GCM，`did` = sha256(device_id) 前 8 位 hex，用来防串号
 ///
 /// 主密钥与服务端 `config('v2board.subscribe_enc_key')` 必须完全一致；
-/// 这里拆成多段并在运行时拼接，避免明文常量被一眼 grep 出来。
+/// 通过 `--dart-define=SUBSCRIBE_ENC_KEY` 编译期注入，仓库源码里不再有它
+/// （2026-11-24 审计实测：dart-define 值会以整串形式留在 AOT 快照里，
+/// `strings`/`grep` 即可提取——对称密钥嵌在分发的二进制里无法根除，
+/// 该加密的定位见 `docs/subscribe-encryption.md`「安全边界」，不宣称
+/// 对抗持二进制的一方）。
 class SubscribeCipher {
   SubscribeCipher._();
 
@@ -36,6 +41,9 @@ class SubscribeCipher {
   static const String _info = 'flclash-sub-v1';
   static const int _nonceLength = 12;
   static const int _tagLength = 16;
+
+  /// 上行（客户端 → 面板）画像上报的 HKDF info，与订阅下行区分开。
+  static const String _infoReport = 'flclash-report-v1';
 
   Uint8List? _masterCache;
 
@@ -156,6 +164,62 @@ class SubscribeCipher {
       counter++;
     }
     return Uint8List.fromList(out.toBytes().sublist(0, length));
+  }
+
+  /// 上报用的密钥种子：`mac|disk_serial|machine_guid`。
+  ///
+  /// 服务端在 `/user/device/register` 里能拿到同样三项，用 `strtoupper(trim(mac))
+  /// . '|' . trim(disk) . '|' . trim(guid)` 复算，所以**不依赖先有 device_id**
+  /// （首次注册没有 device_id 也能加密）。
+  static String reportSeed({
+    required String mac,
+    required String diskSerial,
+    required String machineGuid,
+  }) =>
+      '${mac.trim().toUpperCase()}|${diskSerial.trim()}|${machineGuid.trim()}';
+
+  /// 加密一份上报载荷（AES-256-GCM + HKDF，载荷只走 HTTPS body）。
+  ///
+  /// 返回 `{"v":1,"alg":"A256GCM","kid":"k1","did":"<8 位指纹摘要>","blob":"..."}`，
+  /// 与订阅下行同一套 envelope，但 HKDF info 换成 [infoReport]，
+  /// 服务端用 `SubscribeCipherService::decryptReport()` 解密。
+  /// 未注入主密钥或种子为空时返回 null（调用方回退明文）。
+  Map<String, dynamic>? encodeForReport(String plain, String seed) {
+    if (!isConfigured || seed.isEmpty) {
+      return null;
+    }
+    final key = _hkdfSha256(
+      _master,
+      Uint8List.fromList(utf8.encode(seed)),
+      utf8.encode(_infoReport),
+      32,
+    );
+    final nonce = Uint8List(_nonceLength);
+    final rnd = Random.secure();
+    for (var i = 0; i < nonce.length; i++) {
+      nonce[i] = rnd.nextInt(256);
+    }
+    try {
+      final cipher = GCMBlockCipher(AESEngine())
+        ..init(
+          true,
+          AEADParameters(KeyParameter(key), 128, nonce, Uint8List(0)),
+        );
+      final body = cipher.process(Uint8List.fromList(utf8.encode(plain)));
+      final raw = Uint8List(nonce.length + body.length)
+        ..setRange(0, nonce.length, nonce)
+        ..setRange(nonce.length, nonce.length + body.length, body);
+      return {
+        'v': 1,
+        'alg': 'A256GCM',
+        'kid': 'k1',
+        'did': sha256.convert(utf8.encode(seed)).toString().substring(0, 8),
+        'blob': base64Url.encode(raw).replaceAll('=', ''),
+      };
+    } catch (e) {
+      commonPrint.log('[SubscribeCipher] 画像加密失败: $e');
+      return null;
+    }
   }
 
   static Uint8List _hexToBytes(String hex) {

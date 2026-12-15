@@ -28,6 +28,21 @@ bool _isDeviceRejectionMessage(String? message) {
       text.contains('上限');
 }
 
+/// 把面板下发的 0/1（PHP 的 `(int)` 序列化成 `1`）解析成布尔。
+bool _asFlag(Object? value) {
+  if (value == null) {
+    return false;
+  }
+  if (value is bool) {
+    return value;
+  }
+  if (value is num) {
+    return value != 0;
+  }
+  final text = value.toString().toLowerCase();
+  return text == '1' || text == 'true';
+}
+
 /// V2Board 接口调用失败时抛出，message 直接展示给用户。
 class V2BoardException implements Exception {
   final String message;
@@ -80,6 +95,13 @@ class V2BoardHeartbeatResult {
   /// 面板返回的 `message`（403 时用来判断是「设备被吊销」还是别的业务错误）。
   final String? message;
 
+  /// risk186：账号被封禁（面板 `banned=1`）→ 立即停内核并清除本地订阅。
+  final bool banned;
+
+  /// risk186：仅订阅被封禁（IPv6 诱饵 `sub_banned=1`）→ 停内核，但保留登录态
+  /// 以便用户提交工单申诉。
+  final bool subBanned;
+
   const V2BoardHeartbeatResult({
     required this.ok,
     this.intervalSeconds,
@@ -87,6 +109,8 @@ class V2BoardHeartbeatResult {
     this.active,
     this.domainPool = const <String>[],
     this.message,
+    this.banned = false,
+    this.subBanned = false,
   });
 
   /// JWT 失效（面板 `user` 中间件对过期 token 返回 403 + 「未登录或登陆已过期」）。
@@ -146,8 +170,15 @@ class V2BoardClient {
   )..httpClientAdapter = IOHttpClientAdapter(
       // S-37：面板请求（登录/心跳/订阅/商城/工单）必须校验证书，
       // 不受设置里「校验 TLS 证书」用户开关的影响。
-      createHttpClient: () =>
-          HttpClient()..badCertificateCallback = ((_, _, _) => false),
+      //
+      // 必须显式 DIRECT：全局 FlClashHttpOverrides 会在内核启动后把所有
+      // HttpClient 改成 PROXY localhost:mixedPort，导致这条「直连」通道实际
+      // 走了用户节点代理 ——「直连优先 + 代理兜底」的容灾因此形同虚设，
+      // 节点故障时面板请求收到 502/空响应，客户端判定登录失败并掉登录
+      // （2026-12-09 事故）。代理通道只走 PanelEndpoint.proxyDio。
+      createHttpClient: () => HttpClient()
+        ..badCertificateCallback = ((_, _, _) => false)
+        ..findProxy = ((_) => 'DIRECT'),
     );
 
   String _buildUrl(String baseUrl, String path) {
@@ -250,15 +281,24 @@ class V2BoardClient {
     required String diskSerial,
     required String machineGuid,
     Map<String, dynamic>? profile,
+    /// 加密后的画像载荷（AES-256-GCM，密钥由主密钥 + 设备指纹派生）。
+    /// 有值时服务端解密后使用，[profile] 不再明文上送。
+    Map<String, dynamic>? profileEnc,
   }) async {
+    final payload = <String, dynamic>{
+      'mac': mac,
+      'disk_serial': diskSerial,
+      'machine_guid': machineGuid,
+    };
+    // 加密载荷优先；只有没加密时才回退明文 profile。
+    if (profileEnc != null) {
+      payload['profile_enc'] = profileEnc;
+    } else if (profile != null) {
+      payload['profile'] = profile;
+    }
     final response = await _dio.post<dynamic>(
       _buildUrl(baseUrl, AppConfig.deviceRegisterPath),
-      data: {
-        'mac': mac,
-        'disk_serial': diskSerial,
-        'machine_guid': machineGuid,
-        'profile': ?profile,
-      },
+      data: payload,
       options: Options(headers: {'Authorization': authData}),
     );
     final data = _requireDataMap(response, fallbackMessage: '设备注册失败');
@@ -330,6 +370,9 @@ class V2BoardClient {
           active: (active == null || active.isEmpty) ? null : active,
           domainPool: pool,
           message: _rawMessage(body) ?? _rawMessage(data),
+          // risk186：封禁状态由面板在心跳里下发（旧面板没有这两个键 → false）。
+          banned: _asFlag(data['banned']),
+          subBanned: _asFlag(data['sub_banned']),
         );
       }
       return V2BoardHeartbeatResult(

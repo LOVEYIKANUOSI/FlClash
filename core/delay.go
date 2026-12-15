@@ -12,8 +12,11 @@ import (
 )
 
 const (
-	delayTestConcurrency    = 50
-	defaultTestURL          = "https://www.gstatic.com/generate_204"
+	delayTestConcurrency = 50
+	// 探测地址：cp.cloudflare.com 是 Cloudflare 官方连通性检测端点（返回 204），
+	// 节点端 v2node 会对该域名整体豁免用户流量统计；用 http 而非 https 可以
+	// 省掉一次 TLS 握手的字节。改动时要同步节点端 probe_skip.go 的白名单。
+	defaultTestURL          = "http://cp.cloudflare.com/generate_204"
 	defaultDelayTestTimeout = 5 * time.Second
 )
 

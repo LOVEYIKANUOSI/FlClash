@@ -36,8 +36,47 @@ class FlClashHttpOverrides extends HttpOverrides {
     return findProxyForReader(container.read, url);
   }
 
+  /// 必须直连、绝不能走内核代理的域名（面板 API / 域名池 / 更新清单）。
+  ///
+  /// 2026-12-09 事故：面板请求经 `PROXY localhost:mixedPort` 走用户的代理节点，
+  /// 节点切换/故障时 mihomo 返回 502/空响应 → 客户端判定「登录失败」→ 掉登录；
+  /// 更糟的是此时连不上面板，无法自愈（自噬死锁）。
+  static final Set<String> _directHosts = <String>{};
+
+  /// 同步直连域名集合（由 [AuthStore] 在面板地址/域名池变化时调用）。
+  static void setDirectHosts(Iterable<String?> hosts) {
+    _directHosts
+      ..clear()
+      ..addAll(
+        hosts
+            .whereType<String>()
+            .map((host) => host.trim().toLowerCase())
+            .where((host) => host.isNotEmpty),
+      );
+  }
+
+  /// 当前直连域名（只读，供测试/诊断）。
+  static Set<String> get directHosts => Set.unmodifiable(_directHosts);
+
+  /// host 命中直连集合（含子域匹配）。
+  static bool isDirectHost(String host) {
+    final normalized = host.trim().toLowerCase();
+    if (normalized.isEmpty) {
+      return false;
+    }
+    if (_directHosts.contains(normalized)) {
+      return true;
+    }
+    for (final direct in _directHosts) {
+      if (normalized.endsWith('.$direct')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static String findProxyForReader(ProviderReader read, Uri url) {
-    if ([localhost].contains(url.host)) {
+    if ([localhost].contains(url.host) || isDirectHost(url.host)) {
       return 'DIRECT';
     }
     final isStart = read(isStartProvider);

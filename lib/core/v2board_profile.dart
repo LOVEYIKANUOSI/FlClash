@@ -2,40 +2,44 @@ import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
 
-/// Dawn 订阅配置（Profile）的读写。
+/// 旧版「Dawn 独立订阅配置」的标签。
 ///
-/// 放在 core 而不是 features/v2board：UI 层禁止直接摸 `globalState.container`
-/// （test/lint/ui_layer_singleton_test.dart），而登录态/心跳这些非 widget 代码
-/// 又需要在启动、刷新时改写订阅列表。
+/// 2026-12-05 起专属节点改为**内存注入**（见
+/// `features/v2board/exclusive_nodes.dart`），不再创建独立配置：
+/// 旧版本留下的 `Dawn` 配置会在启动时被 [removeLegacyDawnProfiles] 清掉，
+/// 避免它继续出现在「配置」页面、也不再把专属节点明文落到 profile 文件。
+///
+/// 保留常量是因为 `providers/actions/profiles.dart::_download` 仍按它识别
+/// 历史记录（迁移前的最后一份配置可能在删除前被自动刷新一次）。
 const dawnProfileLabel = 'Dawn';
 
-bool hasDawnProfile() {
+/// 删除所有历史遗留的 Dawn 独立订阅配置（迁移用）。
+///
+/// 放在 core 而不是 features/v2board：UI 层禁止直接摸 `globalState.container`
+/// （test/lint/ui_layer_singleton_test.dart）。
+Future<int> removeLegacyDawnProfiles() async {
   final profiles = globalState.container.read(profilesProvider);
-  // 订阅链接解密失败（换了机器/换了用户/数据损坏）时 url 会退化成空串：
-  // 这种 Dawn 配置既不能刷新也不能用，视为没有，登录后会重新签发。
-  return profiles.any(
-    (profile) => profile.label == dawnProfileLabel && profile.url.isNotEmpty,
-  );
-}
-
-/// 拉取链接并生成一条 Dawn 订阅配置；[replace] 为真时先删掉旧的 Dawn 配置，
-/// 保证「刷新订阅」不会越点越多条。
-Future<void> addDawnProfileFromLink(String url, {bool replace = false}) async {
+  final ids = [
+    for (final profile in profiles)
+      if (profile.label == dawnProfileLabel) profile.id,
+  ];
+  if (ids.isEmpty) {
+    return 0;
+  }
   final notifier = globalState.container.read(profilesActionProvider.notifier);
-  if (replace) {
-    final ids = [
-      for (final profile in globalState.container.read(profilesProvider))
-        if (profile.label == dawnProfileLabel) profile.id,
-    ];
-    for (final id in ids) {
-      try {
-        await notifier.deleteProfile(id);
-      } catch (e) {
-        commonPrint.log(
-          '[V2Board] 清理旧订阅配置失败: ${sanitizeV2BoardLog(e)}',
-        );
-      }
+  var removed = 0;
+  for (final id in ids) {
+    try {
+      await notifier.deleteProfile(id);
+      removed++;
+    } catch (e) {
+      commonPrint.log(
+        '[V2Board] 清理旧 Dawn 配置失败: ${sanitizeV2BoardLog(e)}',
+      );
     }
   }
-  await notifier.addProfileFromLink(url, label: dawnProfileLabel);
+  if (removed > 0) {
+    commonPrint.log('[V2Board] 已移除 $removed 条旧 Dawn 独立配置');
+  }
+  return removed;
 }

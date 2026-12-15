@@ -66,6 +66,11 @@ class SystemIpv6 {
   /// 是否已经尝试过开启（每进程只跑一次）。
   bool get attempted => _attempted;
 
+  /// 允许重新尝试（延迟测试失败时会调用：启动时那次可能被拒绝/网络未就绪）。
+  void resetAttempt() {
+    _attempted = false;
+  }
+
   Future<SystemIpv6Status> inspect({bool force = false}) async {
     if (!system.isWindows) {
       return const SystemIpv6Status(
@@ -140,13 +145,14 @@ class SystemIpv6 {
     }
   }
 
-  /// 检测系统 IPv6；如果被系统禁用，则直接执行开启脚本。
+  /// 检测系统 IPv6；如果被系统禁用，则执行开启脚本。
   ///
-  /// 客户端已通过 manifest 以管理员身份启动，所以这里不需要再 UAC 提权；
-  /// 若因某种原因不是管理员（例如被调试器降权启动），只提示不硬改。
+  /// 客户端普通权限运行时，会通过 UAC 提权（`Start-Process -Verb RunAs`）
+  /// 执行开启脚本（用户 2026-12-12 要求：启动时自动打开系统 IPv6）。
+  /// 用户拒绝 UAC 或提权失败只记日志，不影响主流程。
   ///
   /// 返回 true 表示「系统层面现在已启用」（原本就开着也算）。
-  Future<bool> ensureEnabled() async {
+  Future<bool> ensureEnabled({bool force = false}) async {
     final status = await inspect();
     if (status.enabled) {
       return true;
@@ -155,16 +161,11 @@ class SystemIpv6 {
       // 没有网卡或检测失败，不做任何系统改动。
       return false;
     }
-    if (_attempted) {
+    if (_attempted && !force) {
       return false;
     }
     _attempted = true;
-    if (!await isElevated()) {
-      commonPrint.log('[IPv6] 系统 IPv6 被禁用，但当前进程不是管理员，无法自动开启: $status');
-      dialogs.showBanner('需要以管理员身份运行才能开启系统 IPv6');
-      return false;
-    }
-    commonPrint.log('[IPv6] 系统 IPv6 被禁用，正在以管理员权限开启: $status');
+    commonPrint.log('[IPv6] 系统 IPv6 被禁用，正在尝试开启: $status');
     final executed = await _runEnableScript();
     if (!executed) {
       return false;
@@ -187,17 +188,40 @@ class SystemIpv6 {
       final scriptFile = File(
         '${Directory.systemTemp.path}${Platform.pathSeparator}dawn-enable-ipv6.ps1',
       );
-      await scriptFile.writeAsString(_enableScript, flush: true);
-      final result = await Process.run(
-        'powershell.exe',
-        [
+      // 🔴 必须带 UTF-8 BOM：Windows PowerShell 5.1 读取无 BOM 的 .ps1 时按
+      // 系统 ANSI 编码（中文系统 GBK）解码，任何非 ASCII 字符都会变成乱码并
+      // 导致脚本语法错误（2026-12-12 实测：脚本含中文注释 → 解析失败 →
+      // IPv6 从未真正开启过）。BOM + 全英文脚本双保险。
+      await scriptFile.writeAsString('\uFEFF$_enableScript', flush: true);
+      final List<String> args;
+      if (await isElevated()) {
+        args = [
           '-NoProfile',
           '-NonInteractive',
           '-ExecutionPolicy',
           'Bypass',
           '-File',
           scriptFile.path,
-        ],
+        ];
+      } else {
+        // 普通权限进程改不了 HKLM/网卡绑定，用 RunAs 起一个管理员 PowerShell
+        // 执行脚本（系统会弹一次 UAC）；-Wait 等它结束再重新探测。
+        // 🔴 2026-12-12 实测：加 -WindowStyle Hidden 时 UAC 弹窗只显示约 3 秒
+        // 就被系统取消（用户来不及点「是」），客户端因此从未真正开启过 IPv6。
+        // 去掉 Hidden 后 UAC 正常挂起等待用户确认。
+        final quoted = scriptFile.path.replaceAll("'", "''");
+        args = [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          "Start-Process -FilePath powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','$quoted'",
+        ];
+      }
+      final result = await Process.run(
+        'powershell.exe',
+        args,
         stdoutEncoding: utf8,
         stderrEncoding: utf8,
       );
@@ -221,11 +245,16 @@ $ErrorActionPreference = 'SilentlyContinue'
 $registryDisabled = $false
 $reg = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents).DisabledComponents
 if ($null -ne $reg -and $reg -ne 0) { $registryDisabled = $true }
-$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
-$bindingEnabled = $false
+# Use physical adapters only: virtual links (vEthernet/Bluetooth) sometimes keep
+# ms_tcpip6 disabled on some machines, which would otherwise trigger a UAC
+# prompt at every startup. IPv6 counts as enabled only when EVERY physical
+# adapter that is Up has the ms_tcpip6 binding enabled (the user may uncheck
+# IPv6 on any single NIC).
+$adapters = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' })
+$bindingEnabled = ($adapters.Count -gt 0)
 foreach ($adapter in $adapters) {
   $binding = Get-NetAdapterBinding -Name $adapter.Name -ComponentID 'ms_tcpip6'
-  if ($null -ne $binding -and $binding.Enabled) { $bindingEnabled = $true }
+  if ($null -eq $binding -or -not $binding.Enabled) { $bindingEnabled = $false }
 }
 [pscustomobject]@{
   registryDisabled = $registryDisabled
@@ -241,8 +270,16 @@ $current = (Get-ItemProperty -Path $reg -Name DisabledComponents).DisabledCompon
 if ($null -ne $current -and $current -ne 0) {
   Set-ItemProperty -Path $reg -Name DisabledComponents -Value 0 -Type DWord
 }
-Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
-  Enable-NetAdapterBinding -Name $_.Name -ComponentID 'ms_tcpip6'
+# Enable the IPv6 (ms_tcpip6) binding on EVERY adapter (physical and virtual,
+# connected or not). Only touch adapters where it is currently disabled, so
+# adapters that are already fine are not disturbed. Enabling the binding on a
+# disconnected adapter is harmless and makes IPv6 available next time it
+# connects (2026-12-14 user request: "enable IPv6 on all adapters at startup").
+Get-NetAdapter | ForEach-Object {
+  $b = Get-NetAdapterBinding -Name $_.Name -ComponentID 'ms_tcpip6'
+  if ($null -ne $b -and -not $b.Enabled) {
+    Enable-NetAdapterBinding -Name $_.Name -ComponentID 'ms_tcpip6'
+  }
 }
 exit 0
 ''';

@@ -132,7 +132,11 @@ const defaultSystemDnsFallback = '223.5.5.5';
 const repository = 'chen08209/FlClash';
 const maxMobileWidth = 600;
 const maxLaptopWidth = 840;
-const defaultTestUrl = 'https://www.gstatic.com/generate_204';
+const defaultTestUrl = 'http://cp.cloudflare.com/generate_204';
+
+/// 旧版延迟探测地址。节点端只对 gstatic 的小连接豁免流量，
+/// 迁到 [defaultTestUrl] 后由节点端按专用白名单整体不计费。
+const legacyTestUrl = 'https://www.gstatic.com/generate_204';
 
 const shareLinkSchemes = {
   'hysteria',

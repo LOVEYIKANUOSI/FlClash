@@ -520,7 +520,13 @@ class SetupAction extends _$SetupAction {
         ? await setupState.script?.content
         : null;
     final hasScript = scriptContent?.isNotEmpty == true;
-    final profileBase = !isCustom && !hasScript
+    // 专属节点注入需要完整的 `proxies` 段，但 `getProfileBase()` 为了性能
+    // 会把 proxies / proxy-groups 留在 Core（返回的 config 里这两个键是空的），
+    // 而 Core 合并 base + overlay 时又会用 base 覆盖同名的 proxies —— 注入会被吃掉。
+    // 所以「当前有专属节点」时走完整配置（readConfig）路径，overlay 里带上注入结果，
+    // base 传 null 由 Core 直接采用整份配置。
+    final hasExclusiveNodes = ExclusiveNodesStore.instance.hasNodes;
+    final profileBase = !isCustom && !hasScript && !hasExclusiveNodes
         ? await _core.getProfileBase(profileId)
         : null;
     Map<String, dynamic> rawConfig = isCustom
@@ -543,6 +549,10 @@ class SetupAction extends _$SetupAction {
       proxyGroups: proxyGroups,
       rules: rules,
     );
+    // 专属节点只缓存在内存（ExclusiveNodesStore），在这里注入到运行配置：
+    // 追加 proxies + 加到各策略组，代理页面与普通节点共用一套组。
+    // 注入只作用于本次内核配置，不会写回 profile 文件。
+    ExclusiveNodesStore.instance.injectInto(rawConfig);
     final res = await makeRealProfileTask(
       MakeRealProfileState(
         rules: rules,

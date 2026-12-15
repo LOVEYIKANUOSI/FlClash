@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/core/v2board_ban_cleanup.dart';
 import 'package:fl_clash/core/v2board_profile.dart';
 import 'package:fl_clash/features/update/update_dialog.dart';
 import 'package:fl_clash/features/update/update_service.dart';
@@ -9,9 +10,11 @@ import 'package:fl_clash/state.dart';
 import 'package:flutter/foundation.dart';
 
 import 'app_config.dart';
+import 'app_usage_tracker.dart';
 import 'auth_store.dart';
 import 'client.dart';
 import 'domain_probe_service.dart';
+import 'exclusive_nodes.dart';
 import 'heartbeat_service.dart';
 import 'security_report_service.dart';
 
@@ -37,6 +40,12 @@ class V2BoardState extends ChangeNotifier {
   bool _autoLoginRunning = false;
   bool _recoveringSession = false;
 
+  /// risk186：封禁清理进行中（心跳每 60 秒可能重复下发，避免并发重复删文件）。
+  bool _banCleanupRunning = false;
+
+  /// risk186：订阅封禁（`sub_banned`）只停内核一次，不反复重建。
+  bool _subscriptionBanHandled = false;
+
   /// 最近一次登录/重登失败是否属于网络或面板不可达（不是账号问题）。
   ///
   /// 面板短时故障时绝不能清会话、删免密凭据或踢回登录页——否则面板抖一下
@@ -46,9 +55,12 @@ class V2BoardState extends ChangeNotifier {
   /// 上次因网络失败放弃静默重登的时间，用于退避，避免每 60 秒重登风暴。
   DateTime? _lastNetworkRecoverAt;
 
-  /// Dawn 订阅重签定时器 + 防重入标记。
-  Timer? _dawnRefreshTimer;
-  bool _refreshingDawnProfile = false;
+  /// 专属节点刷新定时器 + 防重入标记。
+  ///
+  /// 2026-12-05 起专属订阅不再是独立 profile：只把节点缓存进内存
+  /// （[ExclusiveNodesStore]），生成内核配置时注入。
+  Timer? _exclusiveRefreshTimer;
+  bool _refreshingExclusive = false;
 
   bool get initialized => _initialized;
   bool get busy => _busy;
@@ -79,7 +91,11 @@ class V2BoardState extends ChangeNotifier {
   DomainSwitchOutcome? get lastProbeOutcome =>
       DomainProbeService.instance.lastOutcome;
 
-  /// App 启动时调用：恢复会话 → 校验登录态 → 重建订阅/服务。
+  /// App 启动时调用：立即放行 UI，会话校验/自动登录/订阅刷新全部转后台。
+  ///
+  /// 2026-12-12 用户要求：启动不要卡在「Dawn / 正在自动登录…」splash 上等 5 秒，
+  /// 只有第一次登录（没有本地会话也没有免密凭据）才显示登录页；其余情况直接进
+  /// 主界面，后台静默恢复。
   Future<void> init() async {
     if (_initStarted) {
       return;
@@ -87,16 +103,34 @@ class V2BoardState extends ChangeNotifier {
     _initStarted = true;
     await _store.init();
     _refreshFromStore();
-    notifyListeners();
-
-    if (!_store.hasSession) {
-      // 没有会话时先试自动登录（勾过且未满 1 年）；失败就停在登录页
-      await _tryAutoLogin();
-      _initialized = true;
-      notifyListeners();
-      return;
+    // 有本地会话时视为已登录，先让主界面用本地配置正常展示；
+    // 后台 checkLogin 发现失效再降级（网络问题则继续沿用本地会话）。
+    if (_store.hasSession) {
+      _loginCompleted = true;
     }
+    _initialized = true;
+    notifyListeners();
+    unawaited(_bootstrapInBackground());
+  }
 
+  /// 后台引导：不阻塞 UI，失败也只记日志/非阻塞提示。
+  Future<void> _bootstrapInBackground() async {
+    try {
+      if (_store.hasSession) {
+        await _restoreSessionInBackground();
+      } else if (_store.autoLoginEnabled) {
+        // 有免密凭据但会话丢了（例如被清过）：后台静默重登，界面先正常展示。
+        await _tryAutoLogin();
+      }
+    } catch (e) {
+      commonPrint.log('[V2Board] 后台引导失败: ${sanitizeV2BoardLog(e)}');
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  /// 有本地会话时的后台恢复：等内核挂上 → 校验登录态 → 刷新订阅/服务。
+  Future<void> _restoreSessionInBackground() async {
     await _waitUntilAttached();
     final authData = _store.authData;
     if (authData == null || authData.isEmpty) {
@@ -119,10 +153,9 @@ class V2BoardState extends ChangeNotifier {
       commonPrint.log('[V2Board] 登录态校验失败（网络异常），沿用本地会话');
     }
 
-    // 已有 Dawn 订阅就用旧的（离线配置本身可用），避免每次启动重复导入/丢失节点选择
-    await _afterLogin(importProfile: !hasDawnProfile());
-    _initialized = true;
-    notifyListeners();
+    // 旧版本把专属订阅存成独立「Dawn」配置；新版本改为内存注入，启动时清掉。
+    await removeLegacyDawnProfiles();
+    await _afterLogin();
   }
 
   /// 登录：账号密码 → 设备注册 → 专属订阅 → 导入订阅 → 启动心跳/域名探测。
@@ -168,6 +201,8 @@ class V2BoardState extends ChangeNotifier {
       // 它们失败不能让整体登录判失败，否则下面 catch 会 clearSession，并让
       // _tryAutoLogin 认为登录失败而删掉免密凭据（现象：免密突然永久失效、必须手输密码）。
       _loginCompleted = true;
+      // risk186：重新登录成功 → 允许再次响应订阅封禁（服务端可能已解除）。
+      _subscriptionBanHandled = false;
 
       // 注册设备（带回环境画像），拿 device_id / totp_secret / 域名池
       Map<String, dynamic>? device;
@@ -182,12 +217,8 @@ class V2BoardState extends ChangeNotifier {
       try {
         // 优先用专属订阅（TOTP 签名），没有设备时退回普通订阅
         _store.setSubscribeUrl(await _resolveSubscribeUrl());
-        // 静默重登（silent）只在还没有 Dawn 配置时导入一次、且不替换：
-        // JWT 两小时就过期，重登不该把用户正在用的配置整个换掉重连。
-        await _afterLogin(
-          importProfile: !silent || !hasDawnProfile(),
-          replaceExisting: !silent,
-        );
+        // 专属节点只缓存进内存、不建独立配置；失败不影响登录结果。
+        await _afterLogin();
       } catch (e) {
         commonPrint.log(
         '[V2Board] 登录后订阅准备失败: ${sanitizeV2BoardLog(e)}',
@@ -199,6 +230,15 @@ class V2BoardState extends ChangeNotifier {
 
       if (!silent) {
         _notice = device == null ? '登录成功（设备注册失败，已回退普通订阅）' : '登录成功';
+      }
+      // risk188（内鬼分析）：检测到抓包/逆向工具时明确提示「只提供基本订阅」。
+      // 提示常驻账户页（固定卡片）；这里覆盖登录成功提示，让用户登录后立刻知道原因。
+      if (SecurityReportService.instance.hasProhibitedTools) {
+        _notice = '检测到抓包/逆向工具，本次仅提供基本订阅（无法提供高质量服务），如有异议请发工单';
+      } else if (!SecurityReportService.instance.hasCompleteData) {
+        // risk189：基本数据拿不到（安全软件拦截等）→ 只给基本订阅，提示用户放行。
+        _notice = '设备基本数据获取失败（可能被安全软件拦截），当前仅提供基本订阅。'
+            '请暂时关闭安全软件，或将本软件加入安全软件白名单后重试';
       }
 
       // 自动登录凭据：勾选就加密保存并重置 1 年有效期，取消勾选就删掉密码。
@@ -323,10 +363,25 @@ class V2BoardState extends ChangeNotifier {
     final tokenlessUrl = _stripSubscribeToken(usableSubscribeUrl);
     final deviceId = _store.deviceId;
     final totpSecret = _store.totpSecret;
-    if (deviceId != null &&
+    final hasDevice = deviceId != null &&
         deviceId.isNotEmpty &&
         totpSecret != null &&
-        totpSecret.isNotEmpty) {
+        totpSecret.isNotEmpty;
+    // risk188（内鬼分析）：检测到抓包/逆向工具 → 只获取「基本订阅」（普通订阅，不含专属节点），
+    // 不再签发专属订阅链接。保证用户基本网络服务，但不提供高质量服务（专属节点）。
+    // 提示 UI 见账户页/仪表盘横幅；服务端对违规设备的专属订阅请求同样 403 双保险。
+    if (hasDevice &&
+        (SecurityReportService.instance.hasProhibitedTools ||
+            !SecurityReportService.instance.hasCompleteData)) {
+      commonPrint.log(
+        '[SUBGUARD] 检测到抓包/逆向工具 '
+        '${SecurityReportService.instance.prohibitedToolNames}，'
+        '本次仅获取普通订阅（不含专属节点）',
+      );
+      ExclusiveNodesStore.instance.clear();
+      return v2BoardClient.buildPlainSubscribeUrl(tokenlessUrl);
+    }
+    if (hasDevice) {
       final signedUrl = v2BoardClient.buildSignedSubscribeUrl(
         subscribeUrl: tokenlessUrl,
         deviceId: deviceId,
@@ -381,11 +436,20 @@ class V2BoardState extends ChangeNotifier {
     }
   }
 
-  /// 登录成功后的统一收尾：生成订阅、启动心跳/探测、导入 profile。
-  Future<void> _afterLogin({
-    required bool importProfile,
-    bool replaceExisting = false,
-  }) async {
+  /// 登录成功后的统一收尾：解析订阅地址、启动心跳/探测、缓存专属节点。
+  Future<void> _afterLogin() async {
+    // risk188（内鬼分析）：严格「先上报用户基本数据，再获取订阅」——
+    // 设备画像（含抓包/逆向工具检测）先上报/本地采集完成，后面的订阅地址解析
+    // 才会根据 hasProhibitedTools 决定是否给专属订阅。上报失败不阻断登录（本地检测已生效）。
+    try {
+      await SecurityReportService.instance.registerWithProfile(
+        skipIfUnchanged: true,
+      );
+    } catch (e) {
+      commonPrint.log(
+        '[V2Board] 登录后画像上报失败（不影响订阅）: ${sanitizeV2BoardLog(e)}',
+      );
+    }
     // 每次登录成功都重新解析订阅地址：面板的 subscribe token 可能已经轮换
     // （例如后台强制重置过期订阅），沿用本地缓存的旧 URL 会一直 403。
     // 面板不可达时才回退到缓存的 URL（本地配置本身仍可用）。
@@ -404,8 +468,66 @@ class V2BoardState extends ChangeNotifier {
     }
     _store.setSubscribeUrl(url);
     _startServices();
-    if (importProfile) {
-      await _importProfile(url, replaceExisting: replaceExisting);
+    await _refreshExclusiveNodes(url);
+    // 前台软件使用时长采集（仅 Windows）：登录后开始，登出停止。
+    // 只记录「可执行文件名 + 累计秒数」，随设备画像加密上报。
+    unawaited(AppUsageTracker.instance.start());
+  }
+
+  /// 拉专属订阅（加密）并只缓存到内存；不创建任何 profile 文件。
+  Future<void> _refreshExclusiveNodes(String url) async {
+    if (!url.contains('app=${AppConfig.appMarker}')) {
+      // 没有设备（未注册/注册失败）时 url 是普通订阅，拉不到专属节点。
+      ExclusiveNodesStore.instance.clear();
+      return;
+    }
+    final before = ExclusiveNodesStore.instance.nodes.length;
+    final ok = await ExclusiveNodesStore.instance.refresh(url);
+    if (!ok) {
+      return;
+    }
+    final after = ExclusiveNodesStore.instance.nodes.length;
+    // 节点集合变化时需要重建内核配置，代理页面才会出现/移除这些节点。
+    if (before != after || after > 0) {
+      unawaited(_reapplyProfile());
+    }
+  }
+
+  Future<void> _reapplyProfile() async {
+    try {
+      await globalState.container
+          .read(setupActionProvider.notifier)
+          .applyProfile(force: true);
+    } catch (e) {
+      commonPrint.log('[V2Board] 应用专属节点失败: ${sanitizeV2BoardLog(e)}');
+    }
+  }
+
+  /// 刷新内存里的专属节点（不下载普通订阅 profile）。
+  ///
+  /// 「更新订阅」按钮先调本方法（applyProfile: false）再下载普通订阅，
+  /// 这样一次 apply 就能同时带上「新的普通节点 + 新的专属节点」。
+  Future<bool> refreshExclusiveNodes({bool applyProfile = true}) async {
+    if (!_store.hasSession) {
+      return false;
+    }
+    try {
+      final url = await _resolveSubscribeUrl();
+      _store.setSubscribeUrl(url);
+      if (!url.contains('app=${AppConfig.appMarker}')) {
+        ExclusiveNodesStore.instance.clear();
+        return false;
+      }
+      final ok = await ExclusiveNodesStore.instance.refresh(url);
+      if (ok && applyProfile) {
+        await _reapplyProfile();
+      }
+      return ok;
+    } catch (e) {
+      commonPrint.log(
+        '[V2Board] 刷新专属节点失败: ${sanitizeV2BoardLog(e)}',
+      );
+      return false;
     }
   }
 
@@ -424,78 +546,39 @@ class V2BoardState extends ChangeNotifier {
     UpdateService.instance.startAutoCheck(
       onUpdateAvailable: () => unawaited(checkUpdateSilently()),
     );
-    _startDawnRefreshTask();
+    _startExclusiveRefreshTask();
 
     _refreshFromStore();
     notifyListeners();
   }
 
-  /// Dawn 专属订阅的 URL 是 2 分钟有效的 TOTP 签名，上游「按 URL 直接下载」
-  /// 的自动更新必然 403 —— 这里单独定时：到期就重新签发 + 重新导入。
-  /// 每小时只在本地读一次 lastUpdateDate；距上次更新超过 autoUpdateDuration
-  /// （默认 24 小时）才真正重新签发下载，也就是**每天最多自动更新一次**。
-  void _startDawnRefreshTask() {
-    _dawnRefreshTimer?.cancel();
-    _dawnRefreshTimer = Timer.periodic(
+  /// 专属订阅的 URL 是 2 分钟有效的 TOTP 签名，节点只缓存在内存里。
+  /// 每小时检查一次：距上次拉取超过 24 小时就重新签发、重新拉取并重建内核配置。
+  void _startExclusiveRefreshTask() {
+    _exclusiveRefreshTimer?.cancel();
+    _exclusiveRefreshTimer = Timer.periodic(
       const Duration(hours: 1),
-      (_) => unawaited(_refreshDawnProfileIfStale()),
+      (_) => unawaited(_refreshExclusiveIfStale()),
     );
-    unawaited(_refreshDawnProfileIfStale());
+    unawaited(_refreshExclusiveIfStale());
   }
 
-  Future<void> _refreshDawnProfileIfStale() async {
-    if (!_store.hasSession || _refreshingDawnProfile) {
+  Future<void> _refreshExclusiveIfStale() async {
+    if (!_store.hasSession || _refreshingExclusive) {
       return;
     }
-    final profiles = globalState.container.read(profilesProvider);
-    final dawn = profiles
-        .where((profile) => profile.label == dawnProfileLabel)
-        .firstOrNull;
-    if (dawn == null || !dawn.autoUpdate) {
-      return;
-    }
-    final stale = dawn.lastUpdateDate
-            ?.add(dawn.autoUpdateDuration)
-            .isBeforeNow ??
-        true;
+    final fetchedAt = ExclusiveNodesStore.instance.fetchedAt;
+    final stale =
+        fetchedAt == null ||
+        DateTime.now().difference(fetchedAt) >= const Duration(hours: 24);
     if (!stale) {
       return;
     }
-    _refreshingDawnProfile = true;
+    _refreshingExclusive = true;
     try {
-      await refreshSubscribe();
+      await refreshSubscribe(applyProfile: false);
     } finally {
-      _refreshingDawnProfile = false;
-    }
-  }
-
-  Future<void> _importProfile(
-    String url, {
-    bool replaceExisting = false,
-  }) async {
-    try {
-      await addDawnProfileFromLink(url, replace: replaceExisting);
-    } catch (e) {
-      final fallbackUrl = _subscribeUrlOnApiHost(url);
-      if (fallbackUrl != null) {
-        commonPrint.log(
-          '[V2Board] 订阅域名不可用，改用当前 API 域名重试: '
-          '${sanitizeV2BoardLog(e)}',
-        );
-        try {
-          await addDawnProfileFromLink(fallbackUrl, replace: replaceExisting);
-          return;
-        } catch (e2) {
-          _lastError = '订阅已获取，但导入失败：${sanitizeV2BoardLog(e2)}';
-          notifyListeners();
-          return;
-        }
-      }
-      commonPrint.log(
-        '[V2Board] 导入订阅失败: ${sanitizeV2BoardLog(e)}',
-      );
-      _lastError = '订阅已获取，但导入失败：${sanitizeV2BoardLog(e)}';
-      notifyListeners();
+      _refreshingExclusive = false;
     }
   }
 
@@ -520,6 +603,15 @@ class V2BoardState extends ChangeNotifier {
     _lastHeartbeatAt = DateTime.now();
     _lastHeartbeatOk = result.ok;
     notifyListeners();
+    // risk186：封禁优先于其它判定——先断网，再谈重登。
+    if (result.banned) {
+      unawaited(forceBanCleanup());
+      return;
+    }
+    if (result.subBanned) {
+      unawaited(stopCoreForSubscriptionBan());
+      return;
+    }
     if (result.isDeviceRevoked) {
       // H-09：心跳 403 是 JWT 已通过、但面板拒绝这台设备（被吊销/解绑/超限）。
       // 静默重登修不好这种情况，不能和 JWT 过期混在一起反复重登。
@@ -539,6 +631,62 @@ class V2BoardState extends ChangeNotifier {
         : message;
     _notice = '设备已被限制，请重新登录或联系客服';
     commonPrint.log('[V2Board] 设备被面板拒绝: ${_lastError ?? ''}');
+    notifyListeners();
+  }
+
+  /// risk186：账号被封禁 —— 立即断开代理、删除本机从面板获取的订阅、清空登录态。
+  ///
+  /// 触发条件：心跳响应 `banned=1`（面板 `UserDeviceController::heartbeat` 下发）。
+  /// 清理范围只有 `ProfileType.url` 的面板订阅（见 `core/v2board_ban_cleanup.dart`），
+  /// 用户自己导入的本地配置文件不动；不做任何隐蔽上报或持久化。
+  Future<void> forceBanCleanup() async {
+    if (_banCleanupRunning) {
+      return;
+    }
+    _banCleanupRunning = true;
+    try {
+      commonPrint.log('[V2Board] 收到账号封禁通知，开始清理本地订阅');
+      HeartbeatService.instance.stop();
+      DomainProbeService.instance.stop();
+      HeartbeatService.instance.onResult = null;
+      DomainProbeService.instance.onOutcome = null;
+      UpdateService.instance.stopAutoCheck();
+      _exclusiveRefreshTimer?.cancel();
+      _exclusiveRefreshTimer = null;
+      ExclusiveNodesStore.instance.clear();
+      unawaited(AppUsageTracker.instance.stop());
+      // 先停内核（断开代理），再删订阅文件：内核持有 profile 时删除可能失败。
+      await stopCoreForBan();
+      await purgePanelSubscriptions();
+      await _store.clearSession();
+      await _store.clearAutoLogin();
+      _loginCompleted = false;
+      _initialized = true;
+      _notice = null;
+      _lastError = '账号已被封禁，如有疑问请联系客服';
+      _refreshFromStore();
+      // 退出到根路由，确保用户看到登录页而不是停在 tools 等子页。
+      final navigator = globalState.navigatorKey.currentState;
+      if (navigator != null && navigator.canPop()) {
+        navigator.popUntil((route) => route.isFirst);
+      }
+      notifyListeners();
+    } catch (e) {
+      commonPrint.log('[V2Board] 封禁清理失败: ${sanitizeV2BoardLog(e)}');
+    } finally {
+      _banCleanupRunning = false;
+    }
+  }
+
+  /// risk186：订阅被封禁（IPv6 诱饵 `sub_banned=1`）—— 只停代理，保留登录态，
+  /// 让用户还能进客户端提交工单申诉；订阅配置不删（可在申诉后恢复）。
+  Future<void> stopCoreForSubscriptionBan() async {
+    if (_subscriptionBanHandled) {
+      return;
+    }
+    _subscriptionBanHandled = true;
+    await stopCoreForBan();
+    _notice = '订阅已被封禁，请提交工单申诉';
     notifyListeners();
   }
 
@@ -581,16 +729,29 @@ class V2BoardState extends ChangeNotifier {
     }
   }
 
-  /// 重新签发专属订阅并重新导入（TOTP 只活 2 分钟，切节点/重连前刷新）。
-  Future<void> refreshSubscribe() async {
+  /// 重新签发专属订阅并刷新内存里的专属节点（TOTP 只活 2 分钟，切节点/重连前刷新）。
+  ///
+  /// [applyProfile] 为真时刷新后立即重建内核配置，代理页面马上出现/移除节点。
+  Future<void> refreshSubscribe({bool applyProfile = true}) async {
     if (!_store.hasSession) {
       return;
     }
     _setBusy(true);
     try {
+      // risk188：先刷新画像/工具检测再解析订阅地址，保证「有工具只给基本订阅」即时生效。
+      try {
+        await SecurityReportService.instance.registerWithProfile(
+          skipIfUnchanged: true,
+        );
+      } catch (_) {}
       final url = await _resolveSubscribeUrl();
       _store.setSubscribeUrl(url);
-      await _importProfile(url, replaceExisting: true);
+      if (url.contains('app=${AppConfig.appMarker}')) {
+        await ExclusiveNodesStore.instance.refresh(url);
+      }
+      if (applyProfile) {
+        await _reapplyProfile();
+      }
       _notice = '订阅已刷新';
     } catch (e) {
       _lastError = '刷新订阅失败：${sanitizeV2BoardLog(e)}';
@@ -649,8 +810,11 @@ class V2BoardState extends ChangeNotifier {
     HeartbeatService.instance.onResult = null;
     DomainProbeService.instance.onOutcome = null;
     UpdateService.instance.stopAutoCheck();
-    _dawnRefreshTimer?.cancel();
-    _dawnRefreshTimer = null;
+    _exclusiveRefreshTimer?.cancel();
+    _exclusiveRefreshTimer = null;
+    ExclusiveNodesStore.instance.clear();
+    // 停止前台使用时长采集并落盘（下次登录继续累加当天数据）
+    unawaited(AppUsageTracker.instance.stop());
     // 只清会话，保留面板地址/邮箱：自动登录要用同一个面板，登录页也能回填
     await _store.clearSession();
     _refreshFromStore();

@@ -4,6 +4,7 @@ import 'package:fl_clash/features/v2board/auth_store.dart';
 import 'package:fl_clash/features/v2board/client.dart';
 import 'package:fl_clash/features/v2board/device_fingerprint.dart';
 import 'package:fl_clash/features/v2board/domain_probe_service.dart';
+import 'package:fl_clash/features/v2board/security_report_service.dart';
 import 'package:fl_clash/features/v2board/v2board_state.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/ui/ui.dart';
@@ -90,6 +91,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     }
   }
 
+  // ignore: unused_element
   String _heartbeatLabel() {
     final at = v2BoardState.lastHeartbeatAt;
     if (at == null) {
@@ -178,6 +180,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     );
   }
 
+  // ignore: unused_element
   Widget _actionTile({
     required Glyph glyph,
     required String label,
@@ -191,6 +194,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     );
   }
 
+  // ignore: unused_element
   Widget _subscribeLinkTile(String url) {
     return ListItem(
       leading: const GlyphIcon(AppGlyphs.copy),
@@ -205,6 +209,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     );
   }
 
+  // ignore: unused_element
   List<Widget> _deviceItems() {
     final fingerprint = _fingerprint;
     final deviceId = v2BoardState.deviceId;
@@ -238,6 +243,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     ];
   }
 
+  // ignore: unused_element
   List<Widget> _probeItems() {
     final outcome = _probeOutcome;
     if (outcome == null) {
@@ -272,6 +278,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     ];
   }
 
+  // ignore: unused_element
   List<Widget> _poolItems(List<String> pool, String activeDomain) {
     if (pool.isEmpty) {
       return [
@@ -309,42 +316,17 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
             title: '订阅',
             items: _subscriptionItems(),
           ),
-          generateSection(
-            items: [
-              _infoTile(
-                glyph: AppGlyphs.profiles,
-                title: state.email.isEmpty ? '未登录' : state.email,
-                subtitle: '面板：${state.panelUrl}',
-              ),
-              _infoTile(
-                glyph: AppGlyphs.dns,
-                title: '当前域名',
-                subtitle: state.activeDomain.isEmpty
-                    ? '未下发'
-                    : state.activeDomain,
-              ),
-              if ((state.subscribeUrl ?? '').isNotEmpty)
-                _subscribeLinkTile(state.subscribeUrl!),
-              _infoTile(
-                glyph: AppGlyphs.clock,
-                title: '心跳',
-                subtitle:
-                    '每 ${state.heartbeatIntervalSeconds}s · ${_heartbeatLabel()}',
-              ),
-            ],
-          ),
-          generateSection(
-            title: '本机设备',
-            items: _deviceItems(),
-          ),
-          generateSection(
-            title: '域名探测',
-            items: _probeItems(),
-          ),
-          generateSection(
-            title: '域名池',
-            items: _poolItems(state.domainPool, state.activeDomain),
-          ),
+          // risk188（内鬼分析）：检测到抓包/逆向工具 → 只给基本订阅，此处固定提示。
+          if (SecurityReportService.instance.hasProhibitedTools) ...[
+            const SizedBox(height: 12),
+            const _ProhibitedToolsNotice(),
+          ],
+          // risk189：设备基本数据获取失败（被安全软件拦截等）→ 只给基本订阅。
+          if (!SecurityReportService.instance.hasCompleteData) ...[
+            const SizedBox(height: 12),
+            const _IncompleteDataNotice(),
+          ],
+          // 2026-12-12 用户要求：账户信息/设备信息/域名探测/域名池 不再显示。
           if (state.notice != null) ...[
             const SizedBox(height: 12),
             Padding(
@@ -369,37 +351,6 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
               ),
             ),
           ],
-          const SizedBox(height: 12),
-          generateSection(
-            title: '操作',
-            items: [
-              _actionTile(
-                glyph: AppGlyphs.sync,
-                label: '刷新专属订阅',
-                onPressed: state.busy
-                    ? null
-                    : () {
-                        state.refreshSubscribe();
-                        _loadUserInfo();
-                      },
-              ),
-              _actionTile(
-                glyph: AppGlyphs.cpu,
-                label: '刷新设备信息（环境画像）',
-                onPressed: state.busy ? null : state.refreshDevice,
-              ),
-              _actionTile(
-                glyph: AppGlyphs.refresh,
-                label: '立即心跳',
-                onPressed: state.busy ? null : state.heartbeatNow,
-              ),
-              _actionTile(
-                glyph: AppGlyphs.dns,
-                label: '立即探测并切换域名',
-                onPressed: state.busy ? null : state.probeNow,
-              ),
-            ],
-          ),
           const SizedBox(height: 24),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -411,6 +362,109 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+/// risk188（内鬼分析）：检测到抓包/逆向工具的固定提示卡。
+///
+/// 只做 UI 提示，不拦截登录、不影响基本网络服务；专属订阅的获取已由
+/// [V2BoardState] 在解析订阅地址时跳过（服务端对违规设备同样 403 双保险）。
+class _ProhibitedToolsNotice extends StatelessWidget {
+  const _ProhibitedToolsNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = context.colorScheme;
+    final names = SecurityReportService.instance.prohibitedToolNames;
+    final nameText = names.isEmpty
+        ? ''
+        : '命中：${names.take(6).join('、')}${names.length > 6 ? ' 等' : ''}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: colorScheme.errorContainer.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '检测到抓包/逆向工具',
+              style: AppTextStyle.subheadline.of(context).copyWith(
+                    color: colorScheme.onErrorContainer,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '电脑上已安装抓包工具和逆向工具，我们不予支持，无法提供高质量服务，'
+              '但保证基本的网络服务。有异议请发工单。',
+              style: AppTextStyle.footnote.of(context).copyWith(
+                    color: colorScheme.onErrorContainer,
+                  ),
+            ),
+            if (nameText.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                nameText,
+                style: AppTextStyle.caption1.of(context).copyWith(
+                      color: colorScheme.onErrorContainer,
+                    ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Text(
+              '请在左侧菜单进入「工单」提交申诉。',
+              style: AppTextStyle.footnote.of(context).copyWith(
+                    color: colorScheme.onErrorContainer,
+                  ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// risk189：设备基本数据获取失败的固定提示卡（安全软件拦截）。
+class _IncompleteDataNotice extends StatelessWidget {
+  const _IncompleteDataNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = context.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: colorScheme.secondaryContainer.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '设备数据获取失败',
+              style: AppTextStyle.subheadline.of(context).copyWith(
+                    color: colorScheme.onSecondaryContainer,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '设备基本数据获取失败（可能被安全软件拦截）。'
+              '请暂时关闭安全软件，或将本软件加入安全软件白名单后重试。'
+              '当前仅提供基本订阅，专属订阅暂不可用。',
+              style: AppTextStyle.footnote.of(context).copyWith(
+                    color: colorScheme.onSecondaryContainer,
+                  ),
+            ),
+          ],
+        ),
       ),
     );
   }

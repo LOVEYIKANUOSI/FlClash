@@ -5,6 +5,16 @@ import 'package:flutter/widgets.dart';
 
 const _expireGap = 12.0;
 
+/// 总量超过这个值就按「无限流量」显示。
+///
+/// 面板里少数账号（老板测试号）把 `transfer_enable` 设成了 99999999 GB 之类的
+/// 超大值来表达「不限量」，直接按字节换算会显示成 97656.2TB 这种荒谬数字。
+/// 1PB 远大于任何真实售卖的套餐（最大 1100GB），不会误伤正常用户。
+const _unlimitedTrafficThreshold = 1024 * 1024 * 1024 * 1024 * 1024;
+
+bool _isUnlimitedTraffic(int total) =>
+    total >= _unlimitedTrafficThreshold;
+
 class SubscriptionInfoView extends StatelessWidget {
   final SubscriptionInfo? subscriptionInfo;
 
@@ -31,10 +41,15 @@ class SubscriptionInfoView extends StatelessWidget {
     }
     final use = info.upload + info.download;
     final total = info.total;
-    final progress = (use / total).clamp(0.0, 1.0).toDouble();
+    final unlimited = _isUnlimitedTraffic(total);
+    final progress = unlimited
+        ? 0.0
+        : (use / total).clamp(0.0, 1.0).toDouble();
 
     final useShow = use.traffic.show;
-    final totalShow = total.traffic.show;
+    final totalShow = unlimited
+        ? context.appLocalizations.infiniteTime
+        : total.traffic.show;
     final expireShow = info.expire != 0
         ? DateTime.fromMillisecondsSinceEpoch(info.expire * 1000).show
         : context.appLocalizations.infiniteTime;
@@ -121,7 +136,9 @@ class SubscriptionInfoDetailView extends StatelessWidget {
               ),
               _buildItem(
                 label: appLocalizations.totalTraffic,
-                value: subscriptionInfo.total.traffic.show,
+                value: _isUnlimitedTraffic(subscriptionInfo.total)
+                    ? appLocalizations.infiniteTime
+                    : subscriptionInfo.total.traffic.show,
               ),
             ],
           ),

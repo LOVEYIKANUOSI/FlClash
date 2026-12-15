@@ -160,7 +160,9 @@ class _DashboardEditorState extends ConsumerState<DashboardEditor>
     final shown = _shown;
     final addable = [
       for (final card in DashboardWidget.values)
-        if (card.platforms.contains(widget.platform) && !shown.contains(card))
+        if (card.platforms.contains(widget.platform) &&
+            !shown.contains(card) &&
+            !hiddenDashboardWidgets.contains(card))
           card,
     ];
     final scale = DashboardDensityScope.scaleOf(context);

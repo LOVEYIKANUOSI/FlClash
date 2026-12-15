@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/core/core.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/features/network/ipv6_support.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/app.dart';
@@ -119,6 +120,12 @@ class _CoreContainerState extends ConsumerState<CoreManager>
     super.onDelay(delay);
     final proxiesAction = ref.read(proxiesActionProvider.notifier);
     proxiesAction.setDelay(delay);
+    // 延迟测试失败（-1 = 超时；0/负值都视为失败）时检查一次系统 IPv6：
+    // 用户可能在使用中把网卡 IPv6 关了，导致所有 IPv6 节点测速超时。
+    final value = delay.value;
+    if (value == null || value <= 0) {
+      Ipv6Support.instance.onDelayFailure();
+    }
     debouncer.call(FunctionTag.updateDelay, () async {
       proxiesAction.updateGroupsDebounce();
     }, duration: const Duration(milliseconds: 5000));

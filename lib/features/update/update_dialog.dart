@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/features/update/update_manifest.dart';
 import 'package:fl_clash/features/update/update_service.dart';
+import 'package:fl_clash/state.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 
@@ -30,7 +31,8 @@ Future<void> _checkAndPrompt({required bool manual}) async {
     if (error != null) {
       dialogs.showBanner(error, level: BannerLevel.error);
     } else {
-      dialogs.showBanner('当前已是最新版本', level: BannerLevel.success);
+      dialogs.showBanner('当前已是最新版本 v${globalState.packageInfo.version}',
+          level: BannerLevel.success);
     }
     return;
   }
@@ -65,12 +67,6 @@ Future<bool?> _showUpdatePrompt(
   UpdateManifest manifest, {
   required bool force,
 }) {
-  final notes = manifest.releaseNotes
-      .split('\n')
-      .map((line) => line.trim())
-      .where((line) => line.isNotEmpty)
-      .take(12)
-      .toList();
   return dialogs.showCommonDialog<bool>(
     dismissible: !force,
     child: Builder(
@@ -93,18 +89,19 @@ Future<bool?> _showUpdatePrompt(
             crossAxisAlignment: CrossAxisAlignment.start,
             spacing: 8,
             children: [
+              // 2026-12-14 用户要求：更新页显式显示「当前版本 → 升级版本号」，
+              // 避免用户分不清「更新了几次」和「现在装的是哪个版本」。
+              Text(
+                '当前版本 v${globalState.packageInfo.version}'
+                ' → 新版本 v${manifest.versionName}',
+                style: AppTextStyle.subheadline.of(context).copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
               if (force)
                 const Text('当前版本已不受支持，必须更新后才能继续使用。'),
-              if (notes.isNotEmpty)
-                for (final line in notes)
-                  Text(line, style: AppTextStyle.subheadline.of(context)),
               if (manifest.source == UpdateSource.github)
                 const Text('来源：GitHub（面板更新服务暂不可用）'),
-              if (manifest.fileSize > 0)
-                Text(
-                  '安装包 ${(manifest.fileSize / 1024 / 1024).toStringAsFixed(1)} MB',
-                  style: AppTextStyle.subheadline.of(context),
-                ),
             ],
           ),
         );

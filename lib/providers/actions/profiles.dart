@@ -40,6 +40,13 @@ class ProfilesAction extends _$ProfilesAction {
   }
 
   Future<void> autoUpdateProfiles() async {
+    // 专属节点只存在内存里（不落盘），普通订阅自动更新时要一起刷新，
+    // 否则专属节点会一直停在启动时那一份。
+    if (V2BoardState.instance.hasSession) {
+      await V2BoardState.instance.refreshExclusiveNodes(
+        applyProfile: false,
+      );
+    }
     for (final id in [
       for (final profile in ref.read(profilesProvider)) profile.id,
     ]) {

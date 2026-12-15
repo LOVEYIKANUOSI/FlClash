@@ -30,10 +30,13 @@ class _V2BoardGateState extends State<V2BoardGate> {
         if (!v2BoardState.initialized) {
           return _Splash();
         }
-        if (!v2BoardState.hasSession) {
-          return const V2BoardLoginScreen();
+        // 有本地会话 = 直接进主界面（后台校验）；有免密凭据时即使会话暂时丢失
+        // 也先进主界面、后台静默重登，避免启动闪一下登录页（2026-12-12 用户要求）。
+        // 只有「既没有会话也没有免密凭据」才显示登录页。
+        if (v2BoardState.hasSession || v2BoardState.autoLoginEnabled) {
+          return widget.child;
         }
-        return widget.child;
+        return const V2BoardLoginScreen();
       },
     );
   }

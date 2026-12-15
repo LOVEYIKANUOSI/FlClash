@@ -45,8 +45,11 @@ class UpdateClient {
       validateStatus: (status) => status != null,
     ),
   )..httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () =>
-          HttpClient()..badCertificateCallback = ((_, _, _) => false),
+      // 更新清单同样是登录态接口，必须直连：全局 HttpOverrides 会把
+      // HttpClient 改成走内核代理，节点故障时会拿到 502/HTML 而非清单。
+      createHttpClient: () => HttpClient()
+        ..badCertificateCallback = ((_, _, _) => false)
+        ..findProxy = ((_) => 'DIRECT'),
     );
 
   /// 查询面板 `/api/v1/user/client/update`。

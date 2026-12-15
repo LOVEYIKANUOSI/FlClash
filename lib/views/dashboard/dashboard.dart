@@ -18,10 +18,8 @@ import 'widgets/core_status_button.dart';
 import 'widgets/subscription_bar.dart';
 import 'widgets/widgets.dart';
 
-// Narrower columns leave a pair of service cells too tight for a status, so
-// the grid stacks them in one.
-const _servicePairColumnMin = 290.0;
-
+// 2026-12-12 用户要求：服务状态/内存信息/连接统计/策略组 不在仪表盘显示，
+// 相关卡片已从布局移除，`_servicePairColumnMin` 因此不再需要。
 const _maxColumnWidth = 440.0;
 
 const _subscriptionBarHeight = 68.0;
@@ -174,11 +172,6 @@ class _DesktopDashboard extends StatelessWidget {
                 (1, NetworkTakeoverTile(TakeoverSwitch.tun)),
               ]
             : const [(2, VpnTile())];
-        final half = columns ~/ 2;
-        final summaries = row([
-          (half, const ConnectionStatsCard()),
-          (half, const ProxyGroupsSummaryCard()),
-        ]);
         if (columns == 2) {
           return SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
@@ -210,11 +203,6 @@ class _DesktopDashboard extends StatelessWidget {
                   middleHeight,
                   row(const [(1, IntranetIpCard()), (1, ProfilesCard())]),
                 ),
-                sized(
-                  middleHeight,
-                  row(const [(1, ServiceStatusCard()), (1, MemoryInfo())]),
-                ),
-                sized(summaryHeight, summaries),
               ],
             ),
           );
@@ -241,13 +229,6 @@ class _DesktopDashboard extends StatelessWidget {
             row([
               (1, const IntranetIpCard()),
               (1, const ProfilesCard()),
-              (
-                1,
-                ServiceStatusCard(
-                  columns: column >= _servicePairColumnMin * scale ? 2 : 1,
-                ),
-              ),
-              (1, const MemoryInfo()),
             ]),
           ),
         ];
@@ -288,11 +269,7 @@ class _DesktopDashboard extends StatelessWidget {
                           ),
                         ],
                       ),
-                    )
-                  else if (fills)
-                    Expanded(child: summaries)
-                  else
-                    sized(summaryHeight, summaries),
+                    ),
                 ],
               ),
             ),
@@ -336,7 +313,9 @@ class _MobileDashboard extends ConsumerWidget {
             final side = dashboardMobileSideOf(constraints.crossAxisExtent);
             final widgets = [
               for (final widget in saved)
-                if (widget.platforms.contains(platform)) widget,
+                if (widget.platforms.contains(platform) &&
+                    !hiddenDashboardWidgets.contains(widget))
+                  widget,
             ];
             if (editing) {
               return DashboardEditor(
