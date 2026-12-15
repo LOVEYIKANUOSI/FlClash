@@ -216,9 +216,7 @@ class V2BoardState extends ChangeNotifier {
       }
 
       try {
-        // 优先用专属订阅（TOTP 签名），没有设备时退回普通订阅
-        _store.setSubscribeUrl(await _resolveSubscribeUrl());
-        // 专属节点只缓存进内存、不建独立配置；失败不影响登录结果。
+        // 普通订阅导入为 profile，专属节点只缓存进内存；失败不影响登录结果。
         await _afterLogin();
       } catch (e) {
         commonPrint.log(
@@ -338,17 +336,19 @@ class V2BoardState extends ChangeNotifier {
     return ok;
   }
 
-  Future<String> _resolveSubscribeUrl() async {
+  Future<Map<String, dynamic>?> _fetchSubscribeInfo() async {
     final authData = _store.authData;
     if (authData == null || authData.isEmpty) {
       throw const V2BoardException('登录状态已失效，请重新登录');
     }
     // 订阅地址必须用面板下发的 subscribe_url：生产 subscribe_path 已随机化，
     // 自己拼 /api/v1/client/subscribe 会 404（签名 payload 才用字面量）。
-    final subscribeInfo = await v2BoardClient.getSubscribe(
-      _store.apiBaseUrl,
-      authData,
-    );
+    return v2BoardClient.getSubscribe(_store.apiBaseUrl, authData);
+  }
+
+  Future<String> _tokenlessSubscribeUrl(
+    Map<String, dynamic>? subscribeInfo,
+  ) async {
     final subscribeUrl = subscribeInfo?['subscribe_url']?.toString() ?? '';
     if (subscribeUrl.isEmpty) {
       throw const V2BoardException('面板未返回订阅链接');
@@ -361,7 +361,21 @@ class V2BoardState extends ChangeNotifier {
     // 长期 token 从 URL 移到 X-Subscribe-Token 请求头（S-35）：
     // URL 只保留 2 分钟时效签名，避免 token 进入 CDN/反代/本地日志与 Referer。
     // 下载侧由 ProfilesAction._download 对 Dawn profile 统一补这个头。
-    final tokenlessUrl = _stripSubscribeToken(usableSubscribeUrl);
+    return _stripSubscribeToken(usableSubscribeUrl);
+  }
+
+  Future<String> _plainSubscribeUrl(
+    Map<String, dynamic>? subscribeInfo,
+  ) async {
+    final tokenlessUrl = await _tokenlessSubscribeUrl(subscribeInfo);
+    return v2BoardClient.buildPlainSubscribeUrl(tokenlessUrl);
+  }
+
+  Future<String> _resolveSubscribeUrl({
+    Map<String, dynamic>? subscribeInfo,
+  }) async {
+    subscribeInfo ??= await _fetchSubscribeInfo();
+    final tokenlessUrl = await _tokenlessSubscribeUrl(subscribeInfo);
     final deviceId = _store.deviceId;
     final totpSecret = _store.totpSecret;
     final hasDevice = deviceId != null &&
@@ -451,16 +465,39 @@ class V2BoardState extends ChangeNotifier {
         '[V2Board] 登录后画像上报失败（不影响订阅）: ${sanitizeV2BoardLog(e)}',
       );
     }
-    // 每次登录成功都重新解析订阅地址：面板的 subscribe token 可能已经轮换
-    // （例如后台强制重置过期订阅），沿用本地缓存的旧 URL 会一直 403。
-    // 面板不可达时才回退到缓存的 URL（本地配置本身仍可用）。
-    String? url;
+    // 每次登录/启动恢复都重新解析订阅地址：面板的 subscribe token 可能已经
+    // 轮换（例如后台强制重置过期订阅），沿用本地缓存的旧 URL 会一直 403。
+    // 普通订阅导入为 profile；面板不可达时沿用现有本地配置。
+    Map<String, dynamic>? subscribeInfo;
     try {
-      url = await _resolveSubscribeUrl();
+      subscribeInfo = await _fetchSubscribeInfo();
     } catch (e) {
       commonPrint.log(
-        '[V2Board] 订阅地址解析失败，沿用本地配置: ${sanitizeV2BoardLog(e)}',
+        '[V2Board] 获取订阅信息失败，沿用本地配置: ${sanitizeV2BoardLog(e)}',
       );
+    }
+    if (subscribeInfo != null) {
+      try {
+        final plainUrl = await _plainSubscribeUrl(subscribeInfo);
+        await globalState.container
+            .read(profilesActionProvider.notifier)
+            .syncV2BoardProfile(plainUrl);
+      } catch (e) {
+        commonPrint.log(
+          '[V2Board] 普通订阅导入/更新失败: ${sanitizeV2BoardLog(e)}',
+        );
+        _lastError = '订阅更新失败：${sanitizeV2BoardLog(e)}';
+      }
+    }
+    String? url;
+    if (subscribeInfo != null) {
+      try {
+        url = await _resolveSubscribeUrl(subscribeInfo: subscribeInfo);
+      } catch (e) {
+        commonPrint.log(
+          '[V2Board] 订阅地址解析失败，沿用本地配置: ${sanitizeV2BoardLog(e)}',
+        );
+      }
     }
     url ??= _store.subscribeUrl;
     if (url == null || url.isEmpty) {
@@ -747,7 +784,14 @@ class V2BoardState extends ChangeNotifier {
           skipIfUnchanged: true,
         );
       } catch (_) {}
-      final url = await _resolveSubscribeUrl();
+      final subscribeInfo = await _fetchSubscribeInfo();
+      if (applyProfile) {
+        final plainUrl = await _plainSubscribeUrl(subscribeInfo);
+        await globalState.container
+            .read(profilesActionProvider.notifier)
+            .syncV2BoardProfile(plainUrl);
+      }
+      final url = await _resolveSubscribeUrl(subscribeInfo: subscribeInfo);
       _store.setSubscribeUrl(url);
       if (url.contains('app=${AppConfig.appMarker}')) {
         await ExclusiveNodesStore.instance.refresh(url);

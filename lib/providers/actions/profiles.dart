@@ -75,6 +75,45 @@ class ProfilesAction extends _$ProfilesAction {
     ref.read(currentProfileIdProvider.notifier).value = profile.id;
   }
 
+  /// 导入/更新 V2Board 的普通订阅配置（专属节点仍在内存里另行注入）。
+  ///
+  /// 普通订阅 URL 已去掉长期 token，下载时由 [_download] 按 V2Board profile
+  /// 标签补 `X-Subscribe-Token` 请求头；下载成功后才替换现有配置，失败不会
+  /// 留下一条空配置。
+  Future<Profile?> syncV2BoardProfile(String url) async {
+    final profiles = ref.read(profilesProvider);
+    final existing = profiles
+        .where((profile) => profile.label == v2boardProfileLabel)
+        .toList();
+    final base = existing.isNotEmpty
+        ? existing.first.copyWith(
+            url: url,
+            type: ProfileType.url,
+            autoUpdate: true,
+          )
+        : Profile.normal(label: v2boardProfileLabel, url: url);
+    final updated = await _download(base);
+    final latest = ref.read(profilesProvider).getProfile(base.id);
+    final target = (latest ?? base).copyWith(
+      label: v2boardProfileLabel,
+      type: ProfileType.url,
+      url: url,
+      autoUpdate: true,
+      subscriptionInfo: updated.subscriptionInfo,
+      lastUpdateDate: updated.lastUpdateDate,
+    );
+    ref.read(profilesProvider.notifier).put(target);
+    if (ref.read(currentProfileIdProvider) == null) {
+      ref.read(currentProfileIdProvider.notifier).value = target.id;
+    }
+    if (ref.read(currentProfileIdProvider) == target.id) {
+      ref.read(setupActionProvider.notifier).applyProfileDebounce(
+        silence: true,
+      );
+    }
+    return target;
+  }
+
   Future<List<Profile>> providerUsers(Profile profile) async {
     if (profile.type == ProfileType.custom) {
       return const [];
@@ -154,9 +193,11 @@ class ProfilesAction extends _$ProfilesAction {
         : null;
     try {
       ref.read(profilesProvider.notifier).put(profile);
-      final updated = await profile.update(
-        validate: (path, key) => _core.validateProfile(path, key),
-      );
+      final updated = isV2BoardProfileLabel(profile.label)
+          ? await _download(profile)
+          : await profile.update(
+              validate: (path, key) => _core.validateProfile(path, key),
+            );
       // The download can take minutes; edits and deletes made meanwhile win.
       final latest = ref.read(profilesProvider).getProfile(profile.id);
       if (latest == null) {
@@ -411,11 +452,11 @@ class ProfilesAction extends _$ProfilesAction {
   }
 
   Future<Profile> _download(Profile profile) async {
-    final isDawn = profile.label == dawnProfileLabel;
+    final isV2Board = isV2BoardProfileLabel(profile.label);
     // 专属订阅的长期 token 不再放在 URL 里（S-35）：从 AuthStore 取出登录
     // token，改走 X-Subscribe-Token 请求头；URL 只剩 2 分钟时效签名。
     Map<String, String>? headers;
-    if (isDawn) {
+    if (isV2Board) {
       final store = AuthStore();
       await store.init();
       final token = store.token;
@@ -426,7 +467,7 @@ class ProfilesAction extends _$ProfilesAction {
     return profile.update(
       validate: (path, key) => _core.validateProfile(path, key),
       headers: headers,
-      transform: isDawn
+      transform: isV2Board
           ? (data) async {
               // 专属订阅（enc=1）下发的正文是 AES-256-GCM 密文 JSON，
               // 必须用本机 device_id 解出 YAML 再交给核心校验。

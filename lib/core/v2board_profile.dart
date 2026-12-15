@@ -13,6 +13,15 @@ import 'package:fl_clash/state.dart';
 /// 历史记录（迁移前的最后一份配置可能在删除前被自动刷新一次）。
 const dawnProfileLabel = 'Dawn';
 
+/// V2Board 普通订阅配置的标签。
+///
+/// 专属节点只留在内存（ExclusiveNodesStore），普通订阅仍需要一条 profile
+/// 才能被内核读取；登录/启动/刷新时由 V2BoardState 自动维护这一条。
+const v2boardProfileLabel = 'Clash';
+
+bool isV2BoardProfileLabel(String label) =>
+    label == v2boardProfileLabel || label == dawnProfileLabel;
+
 /// 删除所有历史遗留的 Dawn 独立订阅配置（迁移用）。
 ///
 /// 放在 core 而不是 features/v2board：UI 层禁止直接摸 `globalState.container`
