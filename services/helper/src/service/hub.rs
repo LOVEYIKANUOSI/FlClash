@@ -50,7 +50,7 @@ const CORE_SOCKET_PREFIX: &str = "/tmp/FlClashSocket_";
 const CORE_SOCKET_SUFFIX: &str = ".sock";
 const PROTOCOL_VERSION_HEADER: &str = "x-flclash-helper-protocol";
 #[cfg(windows)]
-const PROTOCOL_VERSION: &str = "8";
+const PROTOCOL_VERSION: &str = "9";
 #[cfg(not(windows))]
 const PROTOCOL_VERSION: &str = "6";
 const EXPECTED_CORE_SHA256: &str = env!("CORE_SHA256");
@@ -597,6 +597,30 @@ fn get_logs() -> impl Reply {
     )
 }
 
+fn traffic_start() -> warp::reply::Response {
+    match crate::service::traffic::start() {
+        Ok(()) => json_response(&serde_json::json!({"ok": true}), StatusCode::OK),
+        Err(message) => json_response(
+            &serde_json::json!({"ok": false, "error": message}),
+            StatusCode::CONFLICT,
+        ),
+    }
+}
+
+fn traffic_stop() -> warp::reply::Response {
+    match crate::service::traffic::stop() {
+        Ok(()) => json_response(&serde_json::json!({"ok": true}), StatusCode::OK),
+        Err(message) => json_response(
+            &serde_json::json!({"ok": false, "error": message}),
+            StatusCode::CONFLICT,
+        ),
+    }
+}
+
+fn traffic_snapshot() -> warp::reply::Response {
+    json_response(&crate::service::traffic::snapshot(), StatusCode::OK)
+}
+
 fn ping_response(result: Result<PathBuf, Error>) -> warp::reply::Response {
     let (value, status) = match result {
         Ok(path) => (path.to_string_lossy().into_owned(), StatusCode::OK),
@@ -809,8 +833,34 @@ pub(super) fn routes() -> impl Filter<Extract = (impl Reply,), Error = Infallibl
         .and(warp::get())
         .map(get_logs);
 
+    let api_traffic_start = warp::path("traffic")
+        .and(warp::path("start"))
+        .and(warp::path::end())
+        .and(warp::post())
+        .map(traffic_start);
+
+    let api_traffic_stop = warp::path("traffic")
+        .and(warp::path("stop"))
+        .and(warp::path::end())
+        .and(warp::post())
+        .map(traffic_stop);
+
+    let api_traffic_snapshot = warp::path("traffic")
+        .and(warp::path("snapshot"))
+        .and(warp::path::end())
+        .and(warp::get())
+        .map(traffic_snapshot);
+
     native_client
-        .and(api_ping.or(api_start).or(api_stop).or(api_logs))
+        .and(
+            api_ping
+                .or(api_start)
+                .or(api_stop)
+                .or(api_logs)
+                .or(api_traffic_start)
+                .or(api_traffic_stop)
+                .or(api_traffic_snapshot),
+        )
         .recover(handle_rejection)
 }
 
@@ -826,6 +876,11 @@ pub(super) fn release_managed_core_on_shutdown() {
     if let Err(error) = release_managed_core(&mut managed) {
         log_message(format!(
             "Helper could not stop the managed Core on shutdown: {error}"
+        ));
+    }
+    if let Err(error) = crate::service::traffic::stop() {
+        log_message(format!(
+            "Helper could not stop the ETW traffic session on shutdown: {error}"
         ));
     }
 }
@@ -920,7 +975,7 @@ mod tests {
 
     #[test]
     fn protocol_uses_lowercase_session_ownership() {
-        assert_eq!(PROTOCOL_VERSION, if cfg!(windows) { "8" } else { "6" });
+        assert_eq!(PROTOCOL_VERSION, if cfg!(windows) { "9" } else { "6" });
         assert!(is_valid_session_id("0123456789abcdef0123456789abcdef"));
         assert!(!is_valid_session_id("ABCDEF0123456789abcdef0123456789"));
         assert!(!is_valid_session_id("0123456789abcdef"));

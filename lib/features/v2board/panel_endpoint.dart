@@ -201,6 +201,27 @@ class PanelEndpoint {
   ///
   /// 只对「连接层失败 / 超时 / 5xx 源站故障」重试；4xx 是明确的业务错误
   /// （401 未登录、422 参数错误等），换域名/换代理也不会变好。
+  ///
+  /// 注意：面板应用自己返回的 JSON 业务错误（含 500/403 的 `{message: ...}`）
+  /// 不算「通道故障」，见 [isPanelJsonResponse]。
+  static bool isPanelJsonResponse(Response<dynamic> response) {
+    final data = response.data;
+    if (data is Map || data is List) {
+      return true;
+    }
+    final contentType =
+        (response.headers.value(Headers.contentTypeHeader) ?? '')
+            .toLowerCase();
+    if (contentType.contains('application/json')) {
+      return true;
+    }
+    if (data is String) {
+      final text = data.trimLeft();
+      return text.startsWith('{') || text.startsWith('[');
+    }
+    return false;
+  }
+
   static bool isRetryable(DioException error) {
     switch (error.type) {
       case DioExceptionType.connectionTimeout:
@@ -246,7 +267,11 @@ class PanelFailoverInterceptor extends Interceptor {
     final status = response.statusCode ?? 0;
     // 403 也换通道：CF 托管挑战返回的 403 HTML 不是业务错误，
     // 换域名/走代理可能能通（2026-12-12 修复）。
-    if (status >= 500 || status == 403) {
+    // 但面板应用明确返回的 JSON 业务错误（如 register 500 `{message}`、
+    // 设备被限制 403）换域名也不会变好；此前会把一次 500 放大成「域名池逐个
+    // 超时重试」，登录停在「登录中…」数分钟（2026-12-15 本地联调踩坑）。
+    if ((status >= 500 || status == 403) &&
+        !PanelEndpoint.isPanelJsonResponse(response)) {
       // 面板源站故障（容器挂了 / CF 502）也换通道：换域名或走代理可能能通。
       final synthetic = DioException(
         requestOptions: response.requestOptions,
@@ -329,6 +354,10 @@ class PanelFailoverInterceptor extends Interceptor {
         final response = await dio.fetch<dynamic>(next);
         final status = response.statusCode ?? 0;
         if (status >= 500) {
+          // 面板应用自己返回的 JSON 5xx 是确定性业务错误，换通道无益，直接返回。
+          if (PanelEndpoint.isPanelJsonResponse(response)) {
+            return response;
+          }
           // 5xx 也继续换通道（源站故障换域名/走代理可能能通）。
           tried.add(attempt.id);
           lastUri = target;

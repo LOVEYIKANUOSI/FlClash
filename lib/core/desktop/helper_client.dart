@@ -358,6 +358,79 @@ final class HelperClient {
     );
   }
 
+  /// 开始/保持系统级流量统计会话（Windows ETW）。
+  Future<void> startTraffic() async {
+    try {
+      final response = await _dio.post<Object?>(
+        '$baseUrl/traffic/start',
+        options: _options(
+          ResponseType.json,
+          receiveTimeout: const Duration(seconds: 6),
+          acceptAnyStatus: true,
+        ),
+      );
+      final data = _mapFrom(response.data);
+      if (response.statusCode == HttpStatus.ok && data?['ok'] == true) {
+        return;
+      }
+      throw HelperException(
+        code: 'trafficStartFailed',
+        message: '${data?['error'] ?? 'Helper failed to start traffic collection'}',
+        details: data,
+      );
+    } on HelperException {
+      rethrow;
+    } on DioException catch (error) {
+      throw _mapDioException(error, operation: 'traffic start');
+    }
+  }
+
+  /// 暂停系统级流量统计（已累计的数据仍可读取）。
+  Future<void> stopTraffic() async {
+    try {
+      final response = await _dio.post<Object?>(
+        '$baseUrl/traffic/stop',
+        options: _options(
+          ResponseType.json,
+          receiveTimeout: const Duration(seconds: 6),
+          acceptAnyStatus: true,
+        ),
+      );
+      final data = _mapFrom(response.data);
+      if (response.statusCode == HttpStatus.ok && data?['ok'] == true) {
+        return;
+      }
+      throw HelperException(
+        code: 'trafficStopFailed',
+        message: '${data?['error'] ?? 'Helper failed to stop traffic collection'}',
+        details: data,
+      );
+    } on HelperException {
+      rethrow;
+    } on DioException catch (error) {
+      throw _mapDioException(error, operation: 'traffic stop');
+    }
+  }
+
+  /// 读取当前系统级流量快照。
+  Future<Map<String, dynamic>> trafficSnapshot() async {
+    try {
+      final response = await _dio.get<Object?>(
+        '$baseUrl/traffic/snapshot',
+        options: _options(
+          ResponseType.json,
+          receiveTimeout: const Duration(seconds: 4),
+        ),
+      );
+      final data = _responseMap(response, operation: 'traffic snapshot');
+      return Map<String, dynamic>.from(data);
+    } on HelperException {
+      rethrow;
+    } on DioException catch (error) {
+      throw _mapDioException(error, operation: 'traffic snapshot');
+    }
+  }
+
   Map<String, Object?> _responseMap(
     Response<Object?> response, {
     required String operation,

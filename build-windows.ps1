@@ -7,7 +7,8 @@
 #   .\build-windows.ps1
 #
 # 未注入 SUBSCRIBE_ENC_KEY 时构建仍可完成，但专属订阅无法解密（面板未开启 enc 时无影响）。
-# 未注入 PANEL_DEFAULT_URL 时登录页面板地址为空，用户需自己填写（源码不再内置生产入口）。
+# 未注入 PANEL_DEFAULT_URL 时会从 C:\v2node\wyx-v2board\.local-env.md 的
+# PANEL_DEFAULT_URL= 行读取；两处都没有则登录页面板地址为空（源码不内置生产入口）。
 param(
     [switch]$NoClean,  # 跳过 flutter clean（增量构建更快，但改过 Go core 时不要用）
     [string]$Version = "",  # 覆盖版本名（对应 pubspec version 的 + 前面）
@@ -38,6 +39,16 @@ if ([string]::IsNullOrWhiteSpace($key)) {
 }
 
 $panelUrl = $env:PANEL_DEFAULT_URL
+if ([string]::IsNullOrWhiteSpace($panelUrl)) {
+    # 未注入时从面板仓库的 .local-env.md 本地读取（与 SUBSCRIBE_ENC_KEY 同法），
+    # 生产入口不写进仓库源码（S-34），值不进对话/命令行。
+    $localEnv = "C:\v2node\wyx-v2board\.local-env.md"
+    if (Test-Path $localEnv) {
+        $m = Select-String -Path $localEnv -Pattern '^PANEL_DEFAULT_URL=(\S+)\s*$' |
+            Select-Object -First 1
+        if ($m) { $panelUrl = $m.Matches[0].Groups[1].Value }
+    }
+}
 if ([string]::IsNullOrWhiteSpace($panelUrl)) {
     Write-Warning "未设置 PANEL_DEFAULT_URL，登录页不会预填面板地址（用户需自己填）。"
 } else {

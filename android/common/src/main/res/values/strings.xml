@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Dawn</string>
-    <string name="service_channel_name">Dawn Service</string>
+    <string name="app_name">Clash</string>
+    <string name="service_channel_name">Clash Service</string>
 </resources>

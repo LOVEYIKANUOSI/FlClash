@@ -250,7 +250,7 @@ class _DawnAccountItem extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListItem.open(
       leading: const GlyphIcon(AppGlyphs.profiles),
-      title: const Text('Dawn 账户'),
+      title: const Text('Clash 账户'),
       widget: const V2BoardAccountView(),
     );
   }

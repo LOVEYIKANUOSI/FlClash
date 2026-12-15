@@ -1,4 +1,4 @@
-﻿# Dawn / FlClash Windows 安装包构建脚本（M2）
+# Dawn / FlClash Windows 安装包构建脚本（M2）
 #
 # 流程：flutter build（可跳过）→ 渲染 Inno 模板 → ISCC 编译 → 输出 sha256/file_size。
 #
@@ -18,8 +18,9 @@ param(
     [int]$Code = 0,
     [switch]$SkipBuild,
     [switch]$NoClean,
-    [string]$DisplayName = "FlClash",       # 安装器显示名（默认保持上游名，避免用户困惑）
-    [string]$BuildBrand = "Dawn"            # 产物文件名品牌前缀
+    [string]$DisplayName = "Clash",         # 安装器显示名
+    [string]$BuildBrand = "Clash",          # 产物文件名品牌前缀
+    [string]$RustDeskExe = ""               # 随包分发的远程协助组件 exe（默认优先 RustDesk fork 构建）
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +44,22 @@ $distDir = Join-Path $root "dist"
 $icon = Join-Path $root "windows\runner\resources\app_icon.ico"
 $chineseIsl = Join-Path $root "windows\packaging\exe\ChineseSimplified.isl"
 $template = Join-Path $root "windows\packaging\exe\dawn_setup.iss"
+
+# risk190 / Dawn 0.9.25：远程协助组件 = RustDesk fork 无头版（C:\v2node\rustdesk-fork，分支 dawn/remote-assist）
+# 旧的官方原版便携 exe 作为回退（仅当 fork 构建不存在时使用，会弹 RustDesk 窗口）。
+if ([string]::IsNullOrWhiteSpace($RustDeskExe)) {
+    $candidates = @(
+        "C:\v2node\rustdesk-fork\target\release\rustdesk.exe",
+        (Join-Path $root "tmp\rustdesk\rustdesk.exe"),
+        "C:\v2node\wyx-v2board\tmp\rustdesk\rustdesk.exe"
+    )
+    $RustDeskExe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($RustDeskExe) -or -not (Test-Path $RustDeskExe)) {
+    throw "找不到远程协助组件（rustdesk.exe，RustDesk fork 构建）；请用 -RustDeskExe 指定路径"
+}
+$RustDeskExe = (Resolve-Path $RustDeskExe).Path
+Write-Host "RustDesk 组件: $RustDeskExe ($((Get-Item $RustDeskExe).Length) bytes)"
 
 if (-not $SkipBuild) {
     # 只阻塞「build 目录里」的进程（它们会占用即将被覆盖的 exe）；
@@ -73,6 +90,7 @@ $iss = $iss.Replace("@@OUTPUT_BASE@@", $outputBase)
 $iss = $iss.Replace("@@ICON@@", $icon)
 $iss = $iss.Replace("@@CHINESE_ISL@@", $chineseIsl)
 $iss = $iss.Replace("@@SOURCE_DIR@@", $releaseDir)
+$iss = $iss.Replace("@@RUSTDESK_EXE@@", $RustDeskExe)
 Set-Content -Path $issPath -Value $iss -Encoding UTF8
 
 Write-Host "ISCC 编译: $issPath"

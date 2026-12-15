@@ -66,27 +66,27 @@ def main():
     args = ap.parse_args()
 
     root = os.path.dirname(os.path.abspath(__file__))
-    setup_path = os.path.join(root, "dist", f"Dawn-{args.version}-x64-setup.exe")
+    setup_path = os.path.join(root, "dist", f"Clash-{args.version}-x64-setup.exe")
     if not os.path.isfile(setup_path):
         print(f"安装包不存在：{setup_path}（先运行 build + package-windows.ps1）")
         return 1
     size = os.path.getsize(setup_path)
     sha = sha256_file(setup_path)
-    url = f"https://{DOWNLOAD_DOMAIN}/dawn/{args.version}/Dawn-{args.version}-x64-setup.exe"
+    url = f"https://{DOWNLOAD_DOMAIN}/clash/{args.version}/Clash-{args.version}-x64-setup.exe"
     print(f"=== {args.version} ({args.code}) {size} 字节 sha256={sha}\n=== {url}")
 
     if not args.skip_upload:
         cli = ssh_client(KEY45, HOST45)
         try:
-            remote_dir = f"{REMOTE_ROOT}/dawn/{args.version}"
+            remote_dir = f"{REMOTE_ROOT}/clash/{args.version}"
             run(cli, f"mkdir -p '{remote_dir}'")
             sftp = cli.open_sftp()
-            sftp.put(setup_path, f"/tmp/dawn-publish-{args.version}.exe")
+            sftp.put(setup_path, f"/tmp/clash-publish-{args.version}.exe")
             sftp.close()
-            run(cli, f"mv '/tmp/dawn-publish-{args.version}.exe' '{remote_dir}/Dawn-{args.version}-x64-setup.exe'"
+            run(cli, f"mv '/tmp/clash-publish-{args.version}.exe' '{remote_dir}/Clash-{args.version}-x64-setup.exe'"
                      f" && chown -R www:www '{remote_dir}' && chmod -R 755 '{remote_dir}'"
-                     f" && sha256sum '{remote_dir}/Dawn-{args.version}-x64-setup.exe'")
-            remote_sha = run(cli, f"sha256sum '{remote_dir}/Dawn-{args.version}-x64-setup.exe' | cut -d' ' -f1",
+                     f" && sha256sum '{remote_dir}/Clash-{args.version}-x64-setup.exe'")
+            remote_sha = run(cli, f"sha256sum '{remote_dir}/Clash-{args.version}-x64-setup.exe' | cut -d' ' -f1",
                              quiet=True).strip()
             if remote_sha != sha:
                 print(f"远端 sha256 不一致：local={sha} remote={remote_sha}")
@@ -100,18 +100,18 @@ def main():
         try:
             if args.local_file:
                 sftp = cli.open_sftp()
-                sftp.put(setup_path, f"/tmp/dawn-panel-{args.version}.exe")
+                sftp.put(setup_path, f"/tmp/clash-panel-{args.version}.exe")
                 sftp.close()
-                run(cli, f"docker cp /tmp/dawn-panel-{args.version}.exe {CONTAINER}:/tmp/Dawn-{args.version}.exe")
+                run(cli, f"docker cp /tmp/clash-panel-{args.version}.exe {CONTAINER}:/tmp/Clash-{args.version}.exe")
             else:
-                run(cli, f"curl -fL --retry 3 -o /tmp/dawn-panel-{args.version}.exe '{url}'")
-                run(cli, f"docker cp /tmp/dawn-panel-{args.version}.exe {CONTAINER}:/tmp/Dawn-{args.version}.exe")
+                run(cli, f"curl -fL --retry 3 -o /tmp/clash-panel-{args.version}.exe '{url}'")
+                run(cli, f"docker cp /tmp/clash-panel-{args.version}.exe {CONTAINER}:/tmp/Clash-{args.version}.exe")
             notes_esc = args.notes.replace("'", "'\\''")
             optional_flag = " --optional" if args.optional else ""
             run(cli, f"docker exec {CONTAINER} php artisan client:update:add "
-                     f"/tmp/Dawn-{args.version}.exe '{url}' {args.version} {args.code} "
+                     f"/tmp/Clash-{args.version}.exe '{url}' {args.version} {args.code} "
                      f"--notes='{notes_esc}'{optional_flag} --publish")
-            run(cli, f"docker exec {CONTAINER} rm -f /tmp/Dawn-{args.version}.exe")
+            run(cli, f"docker exec {CONTAINER} rm -f /tmp/Clash-{args.version}.exe")
             run(cli, "docker exec wyx-v2board-mysql sh -c "
                      "'mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" wyx_v2board -N -e \"SELECT id,status,version_name,version_code,file_name,file_size,sha256 FROM v2_client_update ORDER BY id DESC LIMIT 2;\"'")
         finally:

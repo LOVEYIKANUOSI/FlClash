@@ -535,6 +535,8 @@ enum PageLabel {
   requests,
   resources,
   dns,
+  remoteAssist,
+  trafficInspection,
 }
 
 enum RuleAction {

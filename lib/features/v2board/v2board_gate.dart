@@ -53,7 +53,7 @@ class _Splash extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              'Dawn',
+              'Clash',
               style: AppTextStyle.largeTitle.of(context, emphasized: true),
             ),
             if (v2BoardState.autoLoginRunning) ...[

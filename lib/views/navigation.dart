@@ -3,6 +3,8 @@ import 'package:fl_clash/common/hidden_items.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/v2board/account_view.dart';
 import 'package:fl_clash/features/v2board/notices_screen.dart';import 'package:fl_clash/features/v2board/shop_screen.dart';
+import 'package:fl_clash/features/v2board/remote_assist_view.dart';
+import 'package:fl_clash/features/v2board/traffic_view.dart';
 import 'package:fl_clash/features/v2board/tickets_screen.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/ui/icons/app_glyphs.dart';
@@ -94,6 +96,18 @@ class Navigation implements NavigationPort {
         label: PageLabel.tools,
         builder: (_) => const ToolsView(),
         modes: [NavigationItemMode.desktop, NavigationItemMode.mobile],
+      ),
+      NavigationItem(
+        glyph: AppGlyphs.devices,
+        label: PageLabel.remoteAssist,
+        builder: (_) => const RemoteAssistView(),
+        modes: const [NavigationItemMode.desktop, NavigationItemMode.more],
+      ),
+      NavigationItem(
+        glyph: AppGlyphs.connections,
+        label: PageLabel.trafficInspection,
+        builder: (_) => const TrafficView(),
+        modes: const [NavigationItemMode.desktop, NavigationItemMode.more],
       ),
     ];
   }

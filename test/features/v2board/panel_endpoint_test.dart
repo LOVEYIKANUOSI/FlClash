@@ -162,4 +162,59 @@ void main() {
       );
     });
   });
+
+  group('面板 JSON 业务错误不按通道故障重试', () {
+    Response<dynamic> res(dynamic data, {String? contentType}) {
+      return Response<dynamic>(
+        requestOptions: RequestOptions(path: '/api/v1/user/device/register'),
+        statusCode: 500,
+        data: data,
+        headers: Headers.fromMap({
+          if (contentType != null) 'content-type': [contentType],
+        }),
+      );
+    }
+
+    test('Laravel 返回的 JSON 对象/数组/JSON 文本是业务响应', () {
+      expect(
+        PanelEndpoint.isPanelJsonResponse(
+          res({'message': 'Server Error'}),
+        ),
+        isTrue,
+      );
+      expect(
+        PanelEndpoint.isPanelJsonResponse(res([{'id': 1}])),
+        isTrue,
+      );
+      expect(
+        PanelEndpoint.isPanelJsonResponse(
+          res('{"message":"Server Error"}'),
+        ),
+        isTrue,
+      );
+      expect(
+        PanelEndpoint.isPanelJsonResponse(
+          res('{"message":"x"}', contentType: 'application/json'),
+        ),
+        isTrue,
+      );
+    });
+
+    test('CF/nginx 的 HTML 5xx 仍按通道故障处理', () {
+      expect(
+        PanelEndpoint.isPanelJsonResponse(
+          res(
+            '<html><body>502 Bad Gateway</body></html>',
+            contentType: 'text/html',
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        PanelEndpoint.isPanelJsonResponse(res('')),
+        isFalse,
+      );
+      expect(PanelEndpoint.isPanelJsonResponse(res(null)), isFalse);
+    });
+  });
 }

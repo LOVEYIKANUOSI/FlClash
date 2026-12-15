@@ -304,7 +304,7 @@ class _V2BoardAccountViewState extends State<V2BoardAccountView> {
     final state = v2BoardState;
     final colorScheme = context.colorScheme;
     return Scaffold(
-      title: 'Dawn 账户',
+      title: 'Clash 账户',
       isLoading: state.busy,
       body: ListView(
         padding: EdgeInsets.only(

@@ -5,5 +5,6 @@ pub mod linux;
 pub mod owner;
 #[cfg(all(feature = "windows-service", target_os = "windows"))]
 pub mod peer;
+pub mod traffic;
 #[cfg(all(feature = "windows-service", target_os = "windows"))]
 pub mod windows;

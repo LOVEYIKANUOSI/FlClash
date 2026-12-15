@@ -17,6 +17,7 @@ import 'domain_probe_service.dart';
 import 'exclusive_nodes.dart';
 import 'heartbeat_service.dart';
 import 'security_report_service.dart';
+import 'traffic_service.dart';
 
 /// Dawn 客户端登录态 + 设备/订阅/心跳/域名池的唯一状态源。
 ///
@@ -472,6 +473,8 @@ class V2BoardState extends ChangeNotifier {
     // 前台软件使用时长采集（仅 Windows）：登录后开始，登出停止。
     // 只记录「可执行文件名 + 累计秒数」，随设备画像加密上报。
     unawaited(AppUsageTracker.instance.start());
+    // 系统级流量检查（仅 Windows；Helper 未安装/未授权时只提示，不弹 UAC）。
+    unawaited(TrafficService.instance.activate());
   }
 
   /// 拉专属订阅（加密）并只缓存到内存；不创建任何 profile 文件。

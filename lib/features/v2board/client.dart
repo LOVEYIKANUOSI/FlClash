@@ -516,6 +516,80 @@ class V2BoardClient {
     );
   }
 
+  /// 远程协助申请列表（risk190）。
+  Future<List<Map<String, dynamic>>> fetchRemoteAssist(
+    String baseUrl,
+    String authData,
+  ) async {
+    final body = await _getJson(
+      baseUrl,
+      '/api/v1/user/remote-assist/fetch',
+      authData,
+    );
+    return _asMapList(body);
+  }
+
+  /// 提交远程协助申请（问题描述 + 申请后多久内可远程 + 本机 RustDesk ID）。
+  ///
+  /// [availHours] 是「申请后 N 小时内可远程」；[slots] 仅旧调用方兼容用。
+  Future<void> submitRemoteAssist(
+    String baseUrl,
+    String authData, {
+    required String rustdeskId,
+    required String description,
+    int? availHours,
+    List<String>? slots,
+    String? deviceId,
+  }) async {
+    final payload = <String, dynamic>{
+      'rustdesk_id': rustdeskId,
+      'description': description,
+      if (slots != null && slots.isNotEmpty) 'slots': slots,
+      if (deviceId != null && deviceId.isNotEmpty) 'device_id': deviceId,
+    };
+    if (availHours != null) {
+      payload['avail_hours'] = availHours;
+    }
+    await _postExpectTrue(
+      baseUrl,
+      '/api/v1/user/remote-assist/save',
+      authData,
+      data: payload,
+      fallbackMessage: '提交远程协助申请失败',
+    );
+  }
+
+  /// 取消进行中的远程协助申请。
+  Future<void> cancelRemoteAssist(
+    String baseUrl,
+    String authData,
+    int id,
+  ) async {
+    await _postExpectTrue(
+      baseUrl,
+      '/api/v1/user/remote-assist/cancel',
+      authData,
+      data: {'id': id},
+      fallbackMessage: '取消远程协助申请失败',
+    );
+  }
+
+  /// 上报设备流量检查的按天/按软件汇总（仅元数据：上传/下载/会话数）。
+  Future<void> reportDeviceTraffic(
+    String baseUrl,
+    String authData, {
+    required String deviceId,
+    required List<Map<String, dynamic>> days,
+  }) async {
+    await _postExpectTrue(
+      baseUrl,
+      '/api/v1/user/device/traffic',
+      authData,
+      data: {'device_id': deviceId, 'days': days},
+      fallbackMessage: '上报流量汇总失败',
+    );
+  }
+
   /// 创建订单（先取消该账号所有未支付订单，避免重复下单被面板拒绝）。
   Future<String> createOrder(
     String baseUrl,

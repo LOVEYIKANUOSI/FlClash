@@ -16,6 +16,8 @@ extension PageLabelL10n on PageLabel {
       PageLabel.tickets => '工单',
       PageLabel.account => '账户',
       PageLabel.tools => appLocalizations.tools,
+      PageLabel.remoteAssist => '远程协助',
+      PageLabel.trafficInspection => '流量检查',
       PageLabel.logs => appLocalizations.logs,
       PageLabel.requests => appLocalizations.requests,
       PageLabel.resources => appLocalizations.resources,

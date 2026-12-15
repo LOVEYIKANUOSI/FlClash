@@ -92,13 +92,13 @@ class _V2BoardLoginScreenState extends State<V2BoardLoginScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    'Dawn',
+                    'Clash',
                     textAlign: TextAlign.center,
                     style: AppTextStyle.largeTitle.of(context, emphasized: true),
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '请登录 Dawn 账号后使用',
+                    '请登录 Clash 账号后使用',
                     textAlign: TextAlign.center,
                     style: AppTextStyle.subheadline.of(context).copyWith(
                       color: colorScheme.onSurfaceVariant,

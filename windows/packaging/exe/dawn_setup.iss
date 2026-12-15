@@ -189,6 +189,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "@@SOURCE_DIR@@\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; risk190：远程协助（RustDesk 官方原版便携 exe，随包分发；不安装服务、不改系统）
+Source: "@@RUSTDESK_EXE@@"; DestDir: "{app}\rustdesk"; Flags: ignoreversion
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Icons]
